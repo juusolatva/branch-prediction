@@ -48,6 +48,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
@@ -75,7 +76,7 @@
 #define MAX_SIZE      (1UL << 30)  /* upper limit for --size                  */
 #define MAX_REPS      100000UL     /* upper limit for --reps                  */
 #define MAX_CPU       1023         /* highest CPU number for --cpu            */
-#define BENCH_REVISION 3           /* bumped whenever measurements change     */
+#define BENCH_REVISION 4           /* bumped whenever measurements change     */
 #define DEFAULT_SEED  0xdeadbeefcafe1234ULL  /* --seed default */
 
 /* Test 2: biases (each with its periodic word) and their common period */
@@ -86,15 +87,6 @@
 #define DB_MIN_ORDER   5
 #define DB_MAX_ORDER   11
 #define DB_MAX_PERIOD  (1u << DB_MAX_ORDER)
-#define DB_ORDERS      (DB_MAX_ORDER - DB_MIN_ORDER + 1)
-#define DB_MIN_SAMPLE  65536  /* elements for test 5's summary lines */
-
-/* Test 6: distances d (filler branches between A and B), powers of two */
-#define D6_MIN_DIST    4
-#define D6_MAX_DIST    1024
-#define D6_DISTS       9
-#define D6_MIN_BLOCKS  64     /* blocks per pass at d = D6_MAX_DIST */
-#define D6_MIN_SAMPLE  65536  /* blocks per pass for a "Correlation used" figure */
 
 /* ── Kernel backend ───────────────────────────────────────────────────────
  * The data-branch kernels (sum_threshold, count_decisions) are one asm
@@ -146,10 +138,10 @@ typedef uint64_t        u64;
 typedef unsigned char   u8;
 
 /* Run-time settings, changed only by command-line options. */
-static size_t   size  = DEFAULT_SIZE;  /* --size: elements per array (tests 1/2/4/5/6),
+static size_t   size  = DEFAULT_SIZE;  /* --size: elements per array (tests 1/2/4),
                                           calls per trial (test 3) */
-static unsigned reps  = DEFAULT_REPS;  /* --reps: passes over the array per trial;
-                                          test 6: scales its branch budget */
+static unsigned reps  = DEFAULT_REPS;  /* --reps: passes over the array per trial
+                                          (tests 1/2/4) */
 static int      trials = 1;            /* -n/--trials: measured trials per variant, each
                                           after TRAIN_RUNS untimed runs */
 static unsigned tests_selected = 0;    /* -t/--test bitmask (bit n-1 = test n);
@@ -159,6 +151,11 @@ static u64      base_seed = DEFAULT_SEED;  /* --seed: every test's input derives
 static int      seed_given = 0;        /* --seed was on the command line */
 static int      cpu_requested = -1;    /* --cpu: CPU to pin to, -1 = none */
 static const char *json_path = NULL;   /* --json: JSON Lines export file */
+
+/* --profile: which grids Tests 5 and 6 measure.  Tests 1–4 ignore it. */
+typedef enum { PROFILE_QUICK, PROFILE_STANDARD, PROFILE_RESEARCH } Profile;
+static const char *const profile_names[] = { "quick", "standard", "research" };
+static Profile  profile = PROFILE_STANDARD;
 
 /* ── Types ───────────────────────────────────────────────────────────────── */
 
@@ -552,10 +549,9 @@ typedef struct {
  *
  * Every measured trial is kept, with its test, variant (the row index in
  * that test's rows[]), pair and run-wide order, so every reported summary
- * can be rebuilt from the trials.  Static arrays: nothing is allocated
- * while measuring.  Up to 71 variant streams × 99 trials fit (--hard -n 99).
+ * can be rebuilt from the trials.  The trial log grows only between tests
+ * (reserve_trials()), so nothing is allocated while measuring.
  * ───────────────────────────────────────────────────────────────────────── */
-#define MAX_TRIAL_RECORDS 8192
 #define MAX_PAIRS         64
 #define TRAIN_RUNS        1         /* untimed runs before every measured trial */
 #define COST_MIN_MISSES_PER_PAIR 1000.0
@@ -568,10 +564,17 @@ typedef struct {
     int         trial;     /* 0-based trial of this variant in this pair */
     const char *call;      /* the kernel call, as written */
     Result      r;
+    int         has_exposure;
+    u64         exposure_before;  /* Test 5: per-site executions of this kernel
+                                     before the timed call (training included) */
 } TrialRecord;
 
-static TrialRecord trial_log[MAX_TRIAL_RECORDS];
+static TrialRecord *trial_log = NULL;
 static int         trial_log_len = 0;
+static int         trial_log_cap = 0;
+/* Exposure for the next logged trial (Test 5), set by its preparation. */
+static int         next_has_exposure = 0;
+static u64         next_exposure = 0;
 
 /* Two variants of one test measured in alternating order. */
 typedef struct {
@@ -597,10 +600,25 @@ static void log_full(const char *what)
     exit(1);
 }
 
+/* Makes room for `streams` more variant streams of trial_count() trials
+ * each (a variant in two pairs is two streams).  Called between tests,
+ * never while measuring. */
+static void reserve_trials(int streams)
+{
+    const long long need = (long long)trial_log_len + (long long)streams * trial_count();
+    if (need <= trial_log_cap) return;
+    if (need > INT_MAX / 2) log_full("trial log");
+    TrialRecord *grown = realloc(trial_log, (size_t)need * sizeof *grown);
+    if (!grown) { perror("realloc"); exit(1); }
+    trial_log = grown;
+    trial_log_cap = (int)need;
+}
+
 static void log_trial(int variant, int pair, int trial, const char *call, const Result *r)
 {
-    if (trial_log_len >= MAX_TRIAL_RECORDS) log_full("trial log");
+    if (trial_log_len >= trial_log_cap) log_full("trial log");
     TrialRecord *t = &trial_log[trial_log_len];
+    memset(t, 0, sizeof *t);
     t->test    = current_test;
     t->variant = variant;
     t->pair    = pair;
@@ -608,6 +626,9 @@ static void log_trial(int variant, int pair, int trial, const char *call, const 
     t->trial   = trial;
     t->call    = call;
     t->r       = *r;
+    t->has_exposure    = next_has_exposure;
+    t->exposure_before = next_exposure;
+    next_has_exposure = 0;
     trial_log_len++;
 }
 
@@ -624,9 +645,10 @@ static int new_pair(int a, int b)
 }
 
 /* What each variant's rows describe, for the export: its label and work,
- * registered by emit_rows(), and its input, registered by log_input() at
- * setup.  One entry per (test, variant). */
-#define MAX_VARIANTS 128
+ * registered by emit_rows(), its input, registered by log_input() at setup,
+ * and its test-specific parameters (log_param()).  One entry per (test,
+ * variant); the table grows outside measurements. */
+#define MAX_PARAMS 16
 
 typedef struct {
     int         test;
@@ -638,10 +660,14 @@ typedef struct {
     int         has_cond;
     u64         cond_true;   /* items per pass whose source condition holds */
     u64         input_hash;  /* fnv1a64() of the input buffer */
+    int         n_params;
+    const char *param_key[MAX_PARAMS];
+    u64         param_val[MAX_PARAMS];
 } VariantInfo;
 
-static VariantInfo variant_info[MAX_VARIANTS];
+static VariantInfo *variant_info = NULL;
 static int         variant_count = 0;
+static int         variant_cap = 0;
 
 /* FNV-1a, 64-bit: identifies an input buffer in the export. */
 static u64 fnv1a64(const u8 *p, size_t n)
@@ -660,7 +686,14 @@ static VariantInfo *variant_entry(int variant)
     for (int i = 0; i < variant_count; i++)
         if (variant_info[i].test == current_test && variant_info[i].variant == variant)
             return &variant_info[i];
-    if (variant_count >= MAX_VARIANTS) log_full("variant table");
+    if (variant_count == variant_cap) {
+        if (variant_cap > INT_MAX / 4) log_full("variant table");
+        const int cap = variant_cap ? 2 * variant_cap : 64;
+        VariantInfo *grown = realloc(variant_info, (size_t)cap * sizeof *grown);
+        if (!grown) { perror("realloc"); exit(1); }
+        variant_info = grown;
+        variant_cap = cap;
+    }
     VariantInfo *v = &variant_info[variant_count++];
     memset(v, 0, sizeof *v);
     v->test = current_test;
@@ -706,6 +739,26 @@ static void log_input(int variant, const u8 *buf, size_t pass_items, int has_con
     v->input_hash = hash;
 }
 
+/* Records one named parameter of a variant (exported in its "params"
+ * object, in logging order).  The same key may be logged again only with
+ * the same value. */
+static void log_param(int variant, const char *key, u64 value)
+{
+    VariantInfo *v = variant_entry(variant);
+    for (int i = 0; i < v->n_params; i++) {
+        if (strcmp(v->param_key[i], key) != 0) continue;
+        if (v->param_val[i] == value) return;
+        fprintf(stderr, "Internal error: test %d variant %d parameter %s logged as "
+                        "%" PRIu64 " and %" PRIu64 "\n", current_test, variant, key,
+                v->param_val[i], value);
+        exit(1);
+    }
+    if (v->n_params == MAX_PARAMS) log_full("parameter list");
+    v->param_key[v->n_params] = key;
+    v->param_val[v->n_params] = value;
+    v->n_params++;
+}
+
 /* The reported row for a variant: its median trial by time over all its
  * logged trials (in any pair), with the fastest and slowest time. */
 static Result representative(int test, int variant)
@@ -744,15 +797,21 @@ static int pair_a_first(int k)
         account_clock(&(res));              \
     } while (0)
 
-#define MEASURE_TRAINED(variant, pair, k, call)                 \
+/* One logged trial after the untimed statement `prepare` (training). */
+#define MEASURE_PREPARED(variant, pair, k, prepare, call)       \
     do {                                                        \
         Result t_;                                              \
         memset(&t_, 0, sizeof t_);                              \
-        for (int r_ = 0; r_ < TRAIN_RUNS; r_++)                 \
-            anti_dce_sink(call);                                \
+        prepare;                                                \
         MEASURE_ONCE(t_, call);                                 \
         log_trial((variant), (pair), (k), #call, &t_);          \
     } while (0)
+
+#define MEASURE_TRAINED(variant, pair, k, call)                 \
+    MEASURE_PREPARED(variant, pair, k,                          \
+                     for (int r_ = 0; r_ < TRAIN_RUNS; r_++)    \
+                         anti_dce_sink(call),                   \
+                     call)
 
 /* Measures `call` `trials` times and reports its median trial. */
 #define MEASURE(res, variant, call)                             \
@@ -1493,6 +1552,108 @@ static u64 count_decisions(const u8 *decisions, size_t n, unsigned n_reps)
     return acc;
 }
 
+/* Test 5's kernels: pattern_sites_N runs N static data branches per block,
+ * site s reading data[block * N + s] (block-major), over `blocks` blocks
+ * and `passes` passes, and returns the number of nonzero bytes seen.  One
+ * asm block holds the whole body, as in count_decisions; the N sites come
+ * from one .rept body whose offset .Lbb_site counts 0 ... N - 1, so every
+ * site is the same instruction sequence reading its own stream.  Without
+ * the asm kernels only N = 1 exists, as a C loop. */
+#if KERNEL_ASM
+#  if defined(__x86_64__)
+#    define PATTERN_ASM(N)                                                \
+    __asm__ __volatile__(                                                 \
+        "test %[b], %[b]\n\t"                                             \
+        "jz 4f\n\t"                                                       \
+        "test %k[r], %k[r]\n\t"                                           \
+        "jz 4f\n"                                                         \
+        "1:\n\t"                                                          \
+        "mov %[arr], %[p]\n"                                              \
+        "2:\n\t"                                                          \
+        ".set .Lbb_site, 0\n\t"                                           \
+        ".rept " #N "\n\t"                                                \
+        "cmpb $0, .Lbb_site(%[p])\n\t"                                    \
+        "je 3f\n\t"                  /* one data branch per site */       \
+        "inc %[acc]\n"                                                    \
+        "3:\n\t"                                                          \
+        ".set .Lbb_site, .Lbb_site + 1\n\t"                               \
+        ".endr\n\t"                                                       \
+        "add $" #N ", %[p]\n\t"                                           \
+        "cmp %[end], %[p]\n\t"                                            \
+        "jne 2b\n\t"                                                      \
+        "dec %k[r]\n\t"                                                   \
+        "jnz 1b\n"                                                        \
+        "4:"                                                              \
+        : [acc] "+r"(acc), [p] "=&r"(p), [r] "+r"(r)                      \
+        : [arr] "r"(data), [end] "r"(data + (size_t)(N) * blocks),        \
+          [b] "r"(blocks)                                                 \
+        : "cc", "memory")
+#  else
+#    define PATTERN_ASM(N)                                                \
+    u64 v;                                                                \
+    __asm__ __volatile__(                                                 \
+        "cbz %[b], 4f\n\t"                                                \
+        "cbz %w[r], 4f\n"                                                 \
+        "1:\n\t"                                                          \
+        "mov %[p], %[arr]\n"                                              \
+        "2:\n\t"                                                          \
+        ".set .Lbb_site, 0\n\t"                                           \
+        ".rept " #N "\n\t"                                                \
+        "ldrb %w[v], [%[p], #.Lbb_site]\n\t"                              \
+        "cbz %w[v], 3f\n\t"          /* one data branch per site */       \
+        "add %[acc], %[acc], #1\n"                                        \
+        "3:\n\t"                                                          \
+        ".set .Lbb_site, .Lbb_site + 1\n\t"                               \
+        ".endr\n\t"                                                       \
+        "add %[p], %[p], #" #N "\n\t"                                     \
+        "cmp %[p], %[end]\n\t"                                            \
+        "b.ne 2b\n\t"                                                     \
+        "subs %w[r], %w[r], #1\n\t"                                       \
+        "b.ne 1b\n"                                                       \
+        "4:"                                                              \
+        : [acc] "+r"(acc), [p] "=&r"(p), [v] "=&r"(v), [r] "+r"(r)        \
+        : [arr] "r"(data), [end] "r"(data + (size_t)(N) * blocks),        \
+          [b] "r"(blocks)                                                 \
+        : "cc", "memory")
+#  endif
+#  define DEF_PATTERN_KERNEL(N)                                           \
+    __attribute__((noinline))                                             \
+    static u64 pattern_sites_##N(const u8 *data, size_t blocks, unsigned passes) \
+    {                                                                     \
+        u64 acc = 0;                                                      \
+        const u8 *p;                                                      \
+        unsigned r = passes;                                              \
+        PATTERN_ASM(N);                                                   \
+        return acc;                                                       \
+    }
+DEF_PATTERN_KERNEL(1)
+DEF_PATTERN_KERNEL(4)
+DEF_PATTERN_KERNEL(16)
+DEF_PATTERN_KERNEL(64)
+DEF_PATTERN_KERNEL(256)
+DEF_PATTERN_KERNEL(512)
+#else
+__attribute__((noinline))
+static u64 pattern_sites_1(const u8 *data, size_t blocks, unsigned passes)
+{
+    u64 acc = 0;
+    /* Emits nothing; without it this body equals count_decisions' C loop
+     * and identical code folding merges the two (section 5 of AGENTS.md). */
+    __asm__ __volatile__("");
+    for (unsigned rep = 0; rep < passes; rep++)
+        for (size_t i = 0; i < blocks; i++)
+            if (data[i])        /* the one site */
+                acc++;
+    return acc;
+}
+#endif
+
+/* 1 if this build has pattern_sites_n. */
+static int pattern_kernel_available(unsigned n)
+{
+    return KERNEL_ASM || n == 1;
+}
+
 #define T2_TITLE "Test 2 — Bias and Ordering"
 #define T2_DESC  "Same number of ones per bias in periodic, clustered and shuffled order, plus constant controls; one branch site."
 #define T2_ROWS  (3 * T2_BIASES + 2)
@@ -1974,26 +2135,6 @@ static void run_test4(FILE *report)
  *
  * ═══════════════════════════════════════════════════════════════════════════ */
 
-#define DB_TITLE "Test 5 — Pattern Learnability"
-#define DB_DESC  "Repeating de Bruijn patterns (orders 5–11, 50% ones) vs. random 50% ones; same kernel as Test 2."
-
-static const char *const db_labels[] = {
-    "Period   32 (k=5)",  "Period   64 (k=6)",  "Period  128 (k=7)",
-    "Period  256 (k=8)",  "Period  512 (k=9)",  "Period 1024 (k=10)",
-    "Period 2048 (k=11)", "Random 50%",
-};
-CHECK_LEN(db_labels_len_check, db_labels, DB_ORDERS + 1);
-
-/* Fills buf with random 0/1 bytes from a fixed seed, leaving the shared RNG
- * stream as it was, so other tests see the same numbers either way. */
-static void fill_random_bits(u8 *buf, size_t n, u64 seed)
-{
-    const u64 saved = rng_state;
-    rng_state = seed;
-    for (size_t i = 0; i < n; i++)
-        buf[i] = (u8)(rng64() >> 63);   /* top bit: xorshift64's low bit is weakest */
-    rng_state = saved;
-}
 
 /* Marks word w in a bitset; returns 1 if it was not marked before. */
 static int mark_new(u8 *set, unsigned w)
@@ -2047,339 +2188,1057 @@ static int debruijn_valid(const u8 *p, unsigned k)
     return ones == period / 2;
 }
 
-/* Whole periods of the longest pattern; with --size >= 1 this also means
- * at least one period. */
-static int test5_size_ok(size_t len)
+/* Test 5 matrix inputs.  A cell is N sites, each repeating its own L-bit
+ * stream, tiled over `blocks` blocks (block-major: data[b * N + s] is
+ * stream s at b mod L).  The main family is one independent random word
+ * per site; constant-0, alternating, de Bruijn and a balanced random
+ * reference are controls.  Nothing is rejected or redrawn: duplicates and
+ * shorter fundamental periods are counted and exported instead. */
+enum { T5_RANDOM_WORDS, T5_CONSTANT0, T5_ALTERNATING, T5_DEBRUIJN, T5_BALANCED_REF };
+static const char *const t5_family_ids[] = {
+    "random-words", "constant-0", "alternating", "de-bruijn", "balanced-ref",
+};
+#define T5_REF_CONFIG 0x7fffffffu   /* test_seed() config of the balanced reference */
+
+typedef struct {
+    unsigned n;        /* static sites per block */
+    unsigned l;        /* stream length (period) */
+    size_t   blocks;   /* blocks per pass, a multiple of l */
+    int      family;
+} T5Cell;
+
+typedef struct {
+    u64      ones;           /* ones per pass, all sites */
+    unsigned distinct;       /* distinct streams among the n sites */
+    unsigned short_period;   /* sites whose fundamental period is below l */
+} T5Stats;
+
+static unsigned log2_exact(unsigned v)
 {
-    return len % DB_MAX_PERIOD == 0;
+    unsigned k = 0;
+    while ((1u << k) < v) k++;
+    return k;
 }
 
-/* Measures count_decisions() on each de Bruijn pattern tiled over buf and
- * on random bits in rand_buf.  The shortest and longest periods are each
- * paired with the random row (pairs[0] and pairs[1]); the others run
- * alone.  Returns 0, measuring nothing more, if a pattern fails its check. */
-static int measure_patterns(u8 *buf, u8 *rand_buf, size_t len,
-                            ReportRow rows[DB_ORDERS + 1], int pairs[2])
+/* Site s's random word: l bits from test_seed(5, (n << 20) | l, s), 64 per
+ * draw, so other sites, cells and tests keep their own streams. */
+static void t5_random_word(const T5Cell *c, unsigned s, u8 *out)
 {
-    u8 pattern[DB_MAX_PERIOD];
-    ReportRow *random_row = &rows[DB_ORDERS];
-    fill_random_bits(rand_buf, len, test_seed(5, 0, 0));
-    for (unsigned k = DB_MIN_ORDER; k <= DB_MAX_ORDER; k++) {
-        const size_t mask = ((size_t)1 << k) - 1;
-        const int v = (int)(k - DB_MIN_ORDER);
-        if (!debruijn_prefer_one(k, pattern) || !debruijn_valid(pattern, k)) {
-            fprintf(stderr, "  ERROR: de Bruijn sequence of order %u is invalid!\n", k);
-            return 0;
+    const u64 saved = rng_state;
+    rng_state = test_seed(5, (c->n << 20) | c->l, s);
+    u64 w = 0;
+    for (unsigned j = 0; j < c->l; j++) {
+        if (j % 64 == 0) w = rng64();
+        out[j] = (u8)((w >> (63 - j % 64)) & 1u);
+    }
+    rng_state = saved;
+}
+
+/* Site s of the balanced reference: exactly l / 2 ones, shuffled. */
+static void t5_balanced(const T5Cell *c, unsigned s, u8 *out)
+{
+    const u64 saved = rng_state;
+    rng_state = test_seed(5, T5_REF_CONFIG, s);
+    for (unsigned j = 0; j < c->l; j++) out[j] = (u8)(j < c->l / 2);
+    shuffle_u8(out, c->l);
+    rng_state = saved;
+}
+
+/* Writes each site's stream into streams[s * l ...] and tiles them into
+ * data (blocks * n bytes).  blocks must be a multiple of l. */
+static void t5_fill(const T5Cell *c, u8 *data, u8 *streams)
+{
+    if (c->l == 0 || c->blocks % c->l != 0) {
+        fprintf(stderr, "Internal error: Test 5 cell N=%u L=%u has %zu blocks, not whole periods\n",
+                c->n, c->l, c->blocks);
+        exit(1);
+    }
+    for (unsigned s = 0; s < c->n; s++) {
+        u8 *st = streams + (size_t)s * c->l;
+        switch (c->family) {
+        case T5_RANDOM_WORDS: t5_random_word(c, s, st); break;
+        case T5_BALANCED_REF: t5_balanced(c, s, st); break;
+        case T5_DEBRUIJN:
+            if (!debruijn_prefer_one(log2_exact(c->l), st)) memset(st, 0, c->l);
+            break;   /* an invalid sequence fails t5_validate() */
+        case T5_ALTERNATING:
+            for (unsigned j = 0; j < c->l; j++) st[j] = (u8)(j & 1u);
+            break;
+        default:
+            memset(st, 0, c->l);
+            break;
         }
-        for (size_t i = 0; i < len; i++) buf[i] = pattern[i & mask];
-        if (k == DB_MIN_ORDER || k == DB_MAX_ORDER)
-            MEASURE_PAIR(rows[v].r, v, count_decisions(buf, len, reps),
-                         random_row->r, DB_ORDERS, count_decisions(rand_buf, len, reps),
-                         pairs[k == DB_MAX_ORDER]);
-        else
-            MEASURE(rows[v].r, v, count_decisions(buf, len, reps));
+    }
+    for (size_t b = 0; b < c->blocks; b++)
+        for (unsigned s = 0; s < c->n; s++)
+            data[b * c->n + s] = streams[(size_t)s * c->l + b % c->l];
+}
+
+/* 1 if stream st (l bytes) is what its family promises. */
+static int t5_family_ok(const T5Cell *c, const u8 *st)
+{
+    const size_t ones = count_ones(st, c->l);
+    switch (c->family) {
+    case T5_DEBRUIJN: {
+        const unsigned k = log2_exact(c->l);
+        return k >= DB_MIN_ORDER && k <= DB_MAX_ORDER && (1u << k) == c->l &&
+               debruijn_valid(st, k);
+    }
+    case T5_BALANCED_REF: return ones == c->l / 2;
+    case T5_CONSTANT0:    return ones == 0;
+    case T5_ALTERNATING:
+        for (unsigned j = 0; j < c->l; j++)
+            if (st[j] != (u8)(j & 1u)) return 0;
+        return 1;
+    default:              return 1;
+    }
+}
+
+/* Copies site s's first period out of data into stream and checks that
+ * every byte is 0 or 1 and that the site repeats with period l over all
+ * blocks; 0 on a mismatch. */
+static int t5_site_stream(const T5Cell *c, const u8 *data, unsigned s, u8 *stream)
+{
+    const unsigned n = c->n;
+    const unsigned l = c->l;
+    if (l == 0) return 0;   /* t5_validate() checks too; the analyzer needs it here */
+    for (size_t b = 0; b < c->blocks; b++) {
+        const u8 v = data[b * n + s];
+        if (b < l) stream[b] = v;
+        if (v > 1 || v != data[(b % l) * n + s]) return 0;
     }
     return 1;
 }
 
-/* Lists the periods at or under 0.05 misses per element; needs the miss
- * counter on every row.  A description of these results, not a capacity. */
-static void print_low_miss_periods(FILE *report, const ReportRow *rows, const Work *w)
+/* 1 if stream s (of l bytes) equals an earlier stream in streams. */
+static int t5_seen_before(const u8 *streams, unsigned s, unsigned l)
 {
-    char list[64] = "";
-    size_t used = 0;
-    for (int i = 0; i <= DB_ORDERS; i++)
-        if (!result_has(&rows[i].r, CTR_MISSES)) return;
-    for (int i = 0; i < DB_ORDERS; i++) {
-        if (misses_per_item(&rows[i].r, w) > 0.05) continue;
-        char period[16];
-        snprintf(period, sizeof period, "%u", 1u << (i + DB_MIN_ORDER));
-        list_append(list, sizeof list, &used, period);
-    }
-    const char *shown = used ? list : "none";
-    printf("  → Periods at ≤ 0.05 misses/elem: %s\n", shown);
-    if (report) fprintf(report, "**Periods at ≤ 0.05 misses/elem:** %s\n\n", shown);
+    for (unsigned t = 0; t < s; t++)
+        if (memcmp(streams + (size_t)s * l, streams + (size_t)t * l, l) == 0) return 1;
+    return 0;
 }
 
-/* Test 5's summary lines: random vs the shortest and longest period, cost
- * per miss, and the low-miss periods.  Below DB_MIN_SAMPLE elements the
- * random row repeats so often that a predictor may learn it, so a note
- * replaces them. */
-static void print_test5_summary(FILE *report, const ReportRow *rows,
-                                const Work *w, size_t len, const int pairs[2])
+/* Rebuilds every site's stream from data alone (the first l blocks), checks
+ * that each byte is 0 or 1, that each site repeats with period l over all
+ * blocks and that each stream fits its family, and counts the statistics.
+ * Returns 0 on any mismatch. */
+static int t5_validate(const T5Cell *c, const u8 *data, T5Stats *st)
 {
-    if (len < DB_MIN_SAMPLE) {
-        printf("\n  → n/a: --size below %d, so a predictor may learn the random row\n",
-               DB_MIN_SAMPLE);
-        if (report)
-            fprintf(report, "_n/a: --size below %d, so a predictor may learn the "
-                            "random row; summary omitted._\n\n", DB_MIN_SAMPLE);
-        return;
+    const unsigned n = c->n;
+    const unsigned l = c->l;
+    memset(st, 0, sizeof *st);
+    if (l == 0 || c->blocks < l || c->blocks % l != 0) return 0;   /* at least one period */
+    u8 *streams = calloc((size_t)n * l, 1);
+    if (!streams) { perror("calloc"); exit(1); }
+    int ok = 1;
+    for (unsigned s = 0; s < n; s++) {
+        u8 *ss = streams + (size_t)s * l;
+        if (!t5_site_stream(c, data, s, ss) || !t5_family_ok(c, ss)) {
+            ok = 0;
+            break;
+        }
+        st->ones += count_ones(ss, l) * (c->blocks / l);
+        st->short_period += fundamental_period(ss, l) < l;
+        st->distinct += !t5_seen_before(streams, s, l);
     }
-    emit_pair_ratio(report, "\n  Random vs period 32:    ", "Random vs period 32",
-                    pairs[0], "");
-    emit_pair_ratio(report, "  Random vs period 2048:  ", "Random vs period 2048",
-                    pairs[1], "");
-    print_pair_cost(report, pairs[0]);
-    print_low_miss_periods(report, rows, w);
+    free(streams);
+    return ok;
+}
+
+/* ── Test 5 grids ─────────────────────────────────────────────────────────
+ * Per profile: groups of N × L cells sharing one block count (a multiple
+ * of every L in the group, so each N has the same data footprint across
+ * its periods), the training exposures, the minimum measured executions
+ * and the point budget (training plus measured executions per trial).
+ * The standard exposure was frozen from the i5-8350U and Raspberry Pi 4
+ * pilots (README, Profile choices): some Pi cells still learn after 64. */
+#define T5_TITLE "Test 5 — Pattern Learnability Matrix"
+#define T5_DESC  "N static data branches per block, each reading its own repeating L-bit random word (block-major); constant, alternating, de Bruijn and balanced-reference controls at N = 1."
+#define T5_MAX_ROWS            200
+#define T5_MIN_MEASURE_PERIODS 64     /* complete periods per site, measured */
+#define T5_CONTROL_BLOCKS      65536
+#define T5_REF_LEN             65536
+
+static const unsigned t5_n_small[] = { 1, 4, 16, 64 };
+static const unsigned t5_n_large[] = { 256, 512 };
+static const unsigned t5_n_one[]   = { 1 };
+static const unsigned t5_l_quick_a[] = { 8, 32 };
+static const unsigned t5_l_quick_b[] = { 16 };
+static const unsigned t5_l_std_a[]   = { 8, 16, 32, 64, 128, 256 };
+static const unsigned t5_l_std_b[]   = { 16, 32, 48 };
+static const unsigned t5_l_res_a[]   = { 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256 };
+static const unsigned t5_l_res_long[] = { 512, 1024, 4096, 16384, 65536 };
+static const unsigned t5_db_all[]   = { 32, 64, 128, 256, 512, 1024, 2048 };
+static const unsigned t5_db_quick[] = { 32, 2048 };
+static const unsigned t5_exp_quick[] = { 8 };
+static const unsigned t5_exp_std[]   = { 512 };
+static const unsigned t5_exp_res[]   = { 8, 64, 512 };
+
+#define T5_LEN(a) ((int)(sizeof a / sizeof a[0]))
+
+typedef struct {
+    const unsigned *n;
+    int             nn;
+    const unsigned *l;
+    int             nl;
+    size_t          blocks;
+} T5Group;
+
+#define T5_GROUP(ns, ls, b) { ns, T5_LEN(ns), ls, T5_LEN(ls), b }
+static const T5Group t5_groups_quick[] = {
+    T5_GROUP(t5_n_small, t5_l_quick_a, 256), T5_GROUP(t5_n_large, t5_l_quick_b, 96),
+};
+static const T5Group t5_groups_std[] = {
+    T5_GROUP(t5_n_small, t5_l_std_a, 256), T5_GROUP(t5_n_large, t5_l_std_b, 96),
+};
+static const T5Group t5_groups_res[] = {
+    T5_GROUP(t5_n_small, t5_l_res_a, 768), T5_GROUP(t5_n_large, t5_l_std_b, 96),
+    T5_GROUP(t5_n_one, t5_l_res_long, 65536),
+};
+
+typedef struct {
+    const T5Group  *groups;
+    int             ngroups;
+    const unsigned *exposures;
+    int             nexp;
+    const unsigned *db;           /* de Bruijn control periods */
+    int             ndb;
+    u64             min_execs;    /* measured data-branch executions per row */
+    u64             budget;       /* training + measured executions per trial */
+} T5Profile;
+
+static const T5Profile t5_profiles[] = {
+    { t5_groups_quick, T5_LEN(t5_groups_quick), t5_exp_quick, T5_LEN(t5_exp_quick),
+      t5_db_quick, T5_LEN(t5_db_quick), 1ULL << 16, 1ULL << 24 },
+    { t5_groups_std, T5_LEN(t5_groups_std), t5_exp_std, T5_LEN(t5_exp_std),
+      t5_db_all, T5_LEN(t5_db_all), 1ULL << 22, 1ULL << 27 },
+    { t5_groups_res, T5_LEN(t5_groups_res), t5_exp_res, T5_LEN(t5_exp_res),
+      t5_db_all, T5_LEN(t5_db_all), 1ULL << 22, 1ULL << 28 },
+};
+CHECK_LEN(t5_profiles_len_check, t5_profiles, PROFILE_RESEARCH + 1);
+
+/* Why a cell was not measured (exported as the "reason" parameter). */
+enum { T5_MEASURED = 0, T5_SKIP_BUDGET = 1, T5_SKIP_BACKEND = 2 };
+
+/* One Test 5 row: its cell, training exposure (periods per site), group
+ * (index into the profile's groups; ngroups for the controls), measured
+ * passes, skip reason and variant id. */
+typedef struct {
+    T5Cell   cell;
+    unsigned exposure;
+    int      group;
+    unsigned passes;
+    int      skip;
+    int      variant;
+} T5Row;
+
+/* Measured passes: at least T5_MIN_MEASURE_PERIODS complete periods per
+ * site and min_execs data-branch executions. */
+static unsigned t5_passes(const T5Cell *c, u64 min_execs)
+{
+    const u64 per_pass = (u64)c->n * c->blocks;
+    const u64 by_periods = ((u64)T5_MIN_MEASURE_PERIODS * c->l + c->blocks - 1) / c->blocks;
+    const u64 by_execs = (min_execs + per_pass - 1) / per_pass;
+    return (unsigned)(by_periods > by_execs ? by_periods : by_execs);
+}
+
+/* T5_MEASURED, or why the row is skipped: no kernel for its N in this
+ * build, or training plus measurement over the profile's point budget. */
+static int t5_skip_reason(const T5Row *r, const T5Profile *p)
+{
+    const T5Cell *c = &r->cell;
+    if (!pattern_kernel_available(c->n)) return T5_SKIP_BACKEND;
+    const u64 per_site = (u64)r->exposure * c->l + (u64)c->blocks * r->passes;
+    return (u64)c->n * per_site > p->budget ? T5_SKIP_BUDGET : T5_MEASURED;
+}
+
+static int t5_add(T5Row *rows, int k, const T5Profile *p, const T5Cell *c,
+                  unsigned exposure, int group)
+{
+    if (k >= T5_MAX_ROWS) log_full("Test 5 row table");
+    T5Row *r = &rows[k];
+    r->cell = *c;
+    r->exposure = exposure;
+    r->group = group;
+    r->passes = t5_passes(c, p->min_execs);
+    r->skip = t5_skip_reason(r, p);
+    r->variant = -1;
+    return k + 1;
+}
+
+/* Adds group g's N × L random-word cells at one exposure. */
+static int t5_add_group(T5Row *rows, int k, const T5Profile *p, int g, unsigned exposure)
+{
+    const T5Group *gr = &p->groups[g];
+    for (int i = 0; i < gr->nn; i++)
+        for (int j = 0; j < gr->nl; j++) {
+            const T5Cell c = { gr->n[i], gr->l[j], gr->blocks, T5_RANDOM_WORDS };
+            k = t5_add(rows, k, p, &c, exposure, g);
+        }
+    return k;
+}
+
+/* The profile's rows: every group's N × L cells per exposure, then the
+ * controls at the last exposure (constant-0, alternating, de Bruijn, the
+ * balanced reference last).  Returns how many. */
+static int t5_rows(const T5Profile *p, T5Row rows[T5_MAX_ROWS])
+{
+    int k = 0;
+    for (int e = 0; e < p->nexp; e++)
+        for (int g = 0; g < p->ngroups; g++)
+            k = t5_add_group(rows, k, p, g, p->exposures[e]);
+    const unsigned last = p->exposures[p->nexp - 1];
+    const T5Cell zero = { 1, 2, T5_CONTROL_BLOCKS, T5_CONSTANT0 };
+    const T5Cell alt = { 1, 2, T5_CONTROL_BLOCKS, T5_ALTERNATING };
+    k = t5_add(rows, k, p, &zero, last, p->ngroups);
+    k = t5_add(rows, k, p, &alt, last, p->ngroups);
+    for (int i = 0; i < p->ndb; i++) {
+        const T5Cell db = { 1, p->db[i], T5_CONTROL_BLOCKS, T5_DEBRUIJN };
+        k = t5_add(rows, k, p, &db, last, p->ngroups);
+    }
+    const T5Cell ref = { 1, T5_REF_LEN, T5_CONTROL_BLOCKS, T5_BALANCED_REF };
+    const int first = k - 2 - p->ndb;
+    k = t5_add(rows, k, p, &ref, last, p->ngroups);
+    /* One pass count for all controls (the longest's), so the de Bruijn
+     * 32 and reference pair, and any two controls, do equal work. */
+    unsigned passes = 0;
+    for (int i = first; i < k; i++)
+        if (rows[i].passes > passes) passes = rows[i].passes;
+    for (int i = first; i < k; i++) {
+        rows[i].passes = passes;
+        rows[i].skip = t5_skip_reason(&rows[i], p);
+    }
+    return k;
+}
+
+/* Per-site executions of each pattern kernel so far (training and timed),
+ * for the exposure records; index by t5_kernel_index(). */
+static u64 t5_site_execs[6];
+
+static int t5_kernel_index(unsigned n)
+{
+    switch (n) {
+    case 1:   return 0;
+    case 4:   return 1;
+    case 16:  return 2;
+    case 64:  return 3;
+    case 256: return 4;
+    default:  return 5;
+    }
+}
+
+/* Calls pattern_sites_N for N = n directly (no function pointers). */
+#define T5_CALL(N) case N: return pattern_sites_##N(data, blocks, passes);
+static u64 t5_run(unsigned n, const u8 *data, size_t blocks, unsigned passes)
+{
+    switch (n) {
+    T5_CALL(1)
+#if KERNEL_ASM
+    T5_CALL(4) T5_CALL(16) T5_CALL(64) T5_CALL(256) T5_CALL(512)
+#endif
+    default:
+        fprintf(stderr, "Internal error: no pattern kernel for N=%u\n", n);
+        exit(1);
+    }
+}
+#undef T5_CALL
+
+/* Runs exactly `periods` periods of every site, untimed: whole passes
+ * over the cell, then a prefix of whole periods.  Returns the kernels'
+ * results. */
+static u64 t5_train(unsigned n, const u8 *data, size_t blocks, unsigned l, unsigned periods)
+{
+    const u64 total = (u64)periods * l;   /* executions per site */
+    const u64 q = total / blocks;
+    const size_t rest = (size_t)(total % blocks);   /* a multiple of l */
+    u64 acc = 0;
+    if (q) acc += t5_run(n, data, blocks, (unsigned)q);
+    if (rest) acc += t5_run(n, data, rest, 1);
+    return acc;
+}
+
+/* A row's untimed preparation: training, then the exposure record of the
+ * trial that follows (per-site executions of this kernel before it). */
+static void t5_prepare(const T5Row *r, const u8 *data)
+{
+    const T5Cell *c = &r->cell;
+    u64 *execs = &t5_site_execs[t5_kernel_index(c->n)];
+    anti_dce_sink(t5_train(c->n, data, c->blocks, c->l, r->exposure));
+    *execs += (u64)r->exposure * c->l;
+    next_exposure = *execs;
+    next_has_exposure = 1;
+    *execs += (u64)c->blocks * r->passes;
+}
+
+/* A row's cell input, checked; NULL (after an error) if the validator
+ * rejects it.  Records the input and parameters of variant r->variant. */
+static u8 *t5_input(const T5Row *r, T5Stats *st)
+{
+    const T5Cell *c = &r->cell;
+    u8 *data = malloc(c->blocks * c->n);
+    u8 *streams = malloc((size_t)c->n * c->l);
+    if (!data || !streams) { perror("malloc"); exit(1); }
+    t5_fill(c, data, streams);
+    free(streams);
+    if (!t5_validate(c, data, st)) {
+        fprintf(stderr, "  ERROR: Test 5 input N=%u L=%u (%s) failed validation\n",
+                c->n, c->l, t5_family_ids[c->family]);
+        free(data);
+        return NULL;
+    }
+    log_input(r->variant, data, c->blocks * c->n, 1, st->ones);
+    return data;
+}
+
+/* The parameters every Test 5 variant records; measured rows add their
+ * stream statistics. */
+static void t5_params(const T5Row *r, const T5Stats *st)
+{
+    const T5Cell *c = &r->cell;
+    const int v = r->variant;
+    log_param(v, "N", c->n);
+    log_param(v, "L", c->l);
+    log_param(v, "blocks", c->blocks);
+    log_param(v, "passes", r->passes);
+    log_param(v, "exposure", r->exposure);
+    log_param(v, "family", (u64)c->family);
+    log_param(v, "group", (u64)r->group);
+    log_param(v, "data_bytes", (u64)c->n * c->blocks);
+    log_param(v, "skipped", r->skip != T5_MEASURED);
+    log_param(v, "reason", (u64)r->skip);
+    if (!st) return;
+    log_param(v, "ones", st->ones);
+    log_param(v, "distinct", st->distinct);
+    log_param(v, "short_period", st->short_period);
+}
+
+/* Measures one row on its own. */
+#define T5_LONE(N)                                                          \
+    case N:                                                                 \
+        for (int k_ = 0; k_ < n_trials; k_++)                               \
+            MEASURE_PREPARED(v, -1, k_, t5_prepare(r, data),                \
+                             pattern_sites_##N(data, blocks, passes));      \
+        break;
+
+static int measure_t5_row(const T5Row *r, ReportRow *row)
+{
+    T5Stats st;
+    u8 *data = t5_input(r, &st);
+    if (!data) return 0;
+    t5_params(r, &st);
+    const int v = r->variant;
+    const size_t blocks = r->cell.blocks;
+    const unsigned passes = r->passes;
+    const int n_trials = trial_count();
+    switch (r->cell.n) {
+    T5_LONE(1)
+#if KERNEL_ASM
+    T5_LONE(4) T5_LONE(16) T5_LONE(64) T5_LONE(256) T5_LONE(512)
+#endif
+    default:
+        break;
+    }
+    row->r = representative(current_test, v);
+    check_result("Test 5 pattern", row->r.result, st.ones * passes);
+    free(data);
+    return 1;
+}
+#undef T5_LONE
+
+/* Measures two N = 1 rows of equal work as one pair, AB/BA. */
+static int measure_t5_pair(const T5Row *ra, const T5Row *rb, ReportRow *a, ReportRow *b,
+                           int *pair)
+{
+    T5Stats sa;
+    T5Stats sb;
+    u8 *da = t5_input(ra, &sa);
+    u8 *db = da ? t5_input(rb, &sb) : NULL;
+    if (!da || !db) { free(da); return 0; }
+    t5_params(ra, &sa);
+    t5_params(rb, &sb);
+    const size_t blocks = ra->cell.blocks;
+    const unsigned passes = ra->passes;
+    const int p = new_pair(ra->variant, rb->variant);
+    for (int k = 0; k < trial_count(); k++) {
+        if (pair_a_first(k)) {
+            MEASURE_PREPARED(ra->variant, p, k, t5_prepare(ra, da), pattern_sites_1(da, blocks, passes));
+            MEASURE_PREPARED(rb->variant, p, k, t5_prepare(rb, db), pattern_sites_1(db, blocks, passes));
+        } else {
+            MEASURE_PREPARED(rb->variant, p, k, t5_prepare(rb, db), pattern_sites_1(db, blocks, passes));
+            MEASURE_PREPARED(ra->variant, p, k, t5_prepare(ra, da), pattern_sites_1(da, blocks, passes));
+        }
+    }
+    a->r = representative(current_test, ra->variant);
+    b->r = representative(current_test, rb->variant);
+    check_result("Test 5 pattern", a->r.result, sa.ones * passes);
+    check_result("Test 5 pattern", b->r.result, sb.ones * passes);
+    *pair = p;
+    free(da);
+    free(db);
+    return 1;
+}
+
+/* Row labels; static because the variant table keeps pointers to them. */
+static char t5_labels[T5_MAX_ROWS][40];
+
+static void t5_label(const T5Row *r, char *buf, size_t n)
+{
+    const T5Cell *c = &r->cell;
+    switch (c->family) {
+    case T5_RANDOM_WORDS:
+        snprintf(buf, n, "N=%3u L=%5u E=%3u", c->n, c->l, r->exposure);
+        break;
+    case T5_DEBRUIJN:
+        snprintf(buf, n, "Control de Bruijn %4u", c->l);
+        break;
+    case T5_BALANCED_REF:
+        snprintf(buf, n, "Control reference %u", c->l);
+        break;
+    default:
+        snprintf(buf, n, "Control %s", t5_family_ids[c->family]);
+        break;
+    }
+}
+
+/* Gives measured rows variant ids 0, 1, ... in row order and skipped rows
+ * the ids after them; returns how many rows are measured. */
+static int t5_number(T5Row *t, int n)
+{
+    int next = 0;
+    for (int i = 0; i < n; i++)
+        if (t[i].skip == T5_MEASURED) t[i].variant = next++;
+    const int measured = next;
+    for (int i = 0; i < n; i++)
+        if (t[i].skip != T5_MEASURED) t[i].variant = next++;
+    return measured;
+}
+
+/* The index in t[] of the row with variant id v (t5_number() gave every
+ * row one, so a miss is an internal error). */
+static int t5_by_variant(const T5Row *t, int n, int v)
+{
+    for (int i = 0; i < n; i++)
+        if (t[i].variant == v) return i;
+    fprintf(stderr, "Internal error: Test 5 has no row for variant %d\n", v);
+    exit(1);
+}
+
+/* Measures every unskipped row, the de Bruijn 32 and reference controls
+ * as the pair.  rows[] is indexed by variant id.  Returns 0 if an input
+ * failed validation (nothing more is measured). */
+static int t5_measure_all(const T5Row *t, int n, ReportRow *rows, Work *works, int *pair)
+{
+    int db32 = -1;
+    int ref = -1;
+    for (int i = 0; i < n; i++) {
+        if (t[i].skip != T5_MEASURED) continue;
+        if (t[i].cell.family == T5_DEBRUIJN && t[i].cell.l == 32) db32 = i;
+        if (t[i].cell.family == T5_BALANCED_REF) ref = i;
+    }
+    for (int i = 0; i < n; i++) {
+        const T5Row *r = &t[i];
+        if (r->skip != T5_MEASURED || i == ref) continue;
+        ReportRow *row = &rows[r->variant];
+        Work *w = &works[r->variant];
+        w->count = (u64)r->cell.n * r->cell.blocks * r->passes;
+        w->unit = "branch";
+        row->work = w;
+        if (i != db32) {
+            if (!measure_t5_row(r, row)) return 0;
+            continue;
+        }
+        ReportRow *rr = &rows[t[ref].variant];
+        Work *rw = &works[t[ref].variant];
+        *rw = *w;
+        rr->work = rw;
+        if (!measure_t5_pair(r, &t[ref], row, rr, pair)) return 0;
+    }
+    return 1;
+}
+
+/* Registers the skipped rows (after the measured ones) and says which:
+ * a count of cells without their kernel in this build, and each cell over
+ * the point budget. */
+static void t5_emit_skipped(FILE *report, const T5Row *t, int n, int measured)
+{
+    static const Work none = { 0, "branch" };
+    char list[512] = "";
+    size_t used = 0;
+    int backend = 0;
+    for (int v = measured; v < n; v++) {
+        const int i = t5_by_variant(t, n, v);
+        log_variant(v, t5_labels[i], &none);
+        t5_params(&t[i], NULL);
+        if (t[i].skip == T5_SKIP_BACKEND) {
+            backend++;
+            continue;
+        }
+        char entry[64];
+        snprintf(entry, sizeof entry, "N=%u L=%u E=%u", t[i].cell.n, t[i].cell.l, t[i].exposure);
+        list_append(list, sizeof list, &used, entry);
+    }
+    if (backend) {
+        printf("  → Skipped: %d cells with N > 1 (they need the assembly kernels)\n", backend);
+        if (report)
+            fprintf(report, "_Skipped: %d cells with N > 1 (they need the assembly kernels)._\n\n",
+                    backend);
+    }
+    if (used) {
+        printf("  → Skipped (over the point budget): %s\n", list);
+        if (report) fprintf(report, "_Skipped (over the point budget): %s._\n\n", list);
+    }
+}
+
+/* One matrix: the measured rows, a group at one exposure and a counter. */
+typedef struct {
+    const T5Row     *t;
+    int              n;
+    const ReportRow *rows;   /* indexed by variant id */
+    const T5Group   *gr;
+    int              g;
+    unsigned         e;
+    int              ctr;
+} T5Matrix;
+
+/* One matrix cell: misses (or cycles) per data-branch execution of the row
+ * with the matrix's group and exposure, N = nn and L = l, "skip" or "–";
+ * returns 1 if it holds a number. */
+static int t5_cell(char *buf, size_t bn, const T5Matrix *m, unsigned nn, unsigned l)
+{
+    for (int i = 0; i < m->n; i++) {
+        const T5Row *r = &m->t[i];
+        if (r->group != m->g || r->exposure != m->e || r->cell.n != nn || r->cell.l != l) continue;
+        if (r->skip != T5_MEASURED) { snprintf(buf, bn, "skip"); return 0; }
+        const Result *res = &m->rows[r->variant].r;
+        const u64 work = m->rows[r->variant].work->count;
+        if (!result_has(res, m->ctr) || !work) break;
+        snprintf(buf, bn, m->ctr == CTR_MISSES ? "%.3f" : "%.2f",
+                 (double)res->counts[m->ctr] / (double)work);
+        return 1;
+    }
+    snprintf(buf, bn, "–");
+    return 0;
+}
+
+/* One N × L table of a group at one exposure, if any cell has the counter. */
+static void t5_matrix(FILE *report, const T5Matrix *m)
+{
+    const T5Group *gr = m->gr;
+    const unsigned e = m->e;
+    char cell[32];
+    int any = 0;
+    for (int i = 0; i < gr->nn; i++)
+        for (int j = 0; j < gr->nl; j++)
+            any += t5_cell(cell, sizeof cell, m, gr->n[i], gr->l[j]);
+    if (!any) return;
+    const char *what = m->ctr == CTR_MISSES ? "Misses" : "Cycles";
+    printf("\n  %s per data branch (blocks %zu, E=%u):\n  %5s", what, gr->blocks, e, "N");
+    if (report) fprintf(report, "**%s per data branch (blocks %zu, E=%u):**\n\n| N |",
+                        what, gr->blocks, e);
+    for (int j = 0; j < gr->nl; j++) {
+        snprintf(cell, sizeof cell, "L=%u", gr->l[j]);
+        printf(" %13s", cell);
+        if (report) fprintf(report, " L=%u |", gr->l[j]);
+    }
+    printf("\n");
+    if (report) {
+        fputs("\n|---:|", report);
+        for (int j = 0; j < gr->nl; j++) fputs("---:|", report);
+        fputc('\n', report);
+    }
+    for (int i = 0; i < gr->nn; i++) {
+        printf("  %5u", gr->n[i]);
+        if (report) fprintf(report, "| %u |", gr->n[i]);
+        for (int j = 0; j < gr->nl; j++) {
+            t5_cell(cell, sizeof cell, m, gr->n[i], gr->l[j]);
+            printf(" %13s", cell);
+            if (report) fprintf(report, " %s |", cell);
+        }
+        printf("\n");
+        if (report) fputc('\n', report);
+    }
+    if (report) fputc('\n', report);
+}
+
+/* The training, footprint, contamination and interpretation notes. */
+static void t5_notes(FILE *report, const T5Profile *p)
+{
+    char exp[64] = "";
+    char groups[128] = "";
+    size_t eu = 0;
+    size_t gu = 0;
+    for (int e = 0; e < p->nexp; e++) {
+        char x[16];
+        snprintf(x, sizeof x, "%u", p->exposures[e]);
+        list_append(exp, sizeof exp, &eu, x);
+    }
+    for (int g = 0; g < p->ngroups; g++) {
+        char x[32];
+        snprintf(x, sizeof x, "N × %zu", p->groups[g].blocks);
+        list_append(groups, sizeof groups, &gu, x);
+    }
+    char line[4][320];
+    snprintf(line[0], sizeof line[0], "Training: %s complete periods per site before every "
+             "trial; cumulative exposure per kernel is in the export (exposure_before).", exp);
+    snprintf(line[1], sizeof line[1], "Footprint: %s data bytes per cell in each group (%u "
+             "for the controls); cache residency is not measured.", groups, T5_CONTROL_BLOCKS);
+    snprintf(line[2], sizeof line[2], "Misses include the block and pass loop branches "
+             "(1 per N data branches, plus pass exits).");
+    snprintf(line[3], sizeof line[3], "These rates describe this kernel's learnability on "
+             "this machine; no knee here is a table capacity or history length.");
+    for (int i = 0; i < 4; i++) {
+        printf("  → %s\n", line[i]);
+        if (report) fprintf(report, "_%s_\n\n", line[i]);
+    }
+}
+
+static void t5_summary(FILE *report, const T5Row *t, int n, const ReportRow *rows,
+                       const T5Profile *p, int pair)
+{
+    for (int e = 0; e < p->nexp; e++)
+        for (int g = 0; g < p->ngroups; g++) {
+            T5Matrix m = { t, n, rows, &p->groups[g], g, p->exposures[e], CTR_MISSES };
+            t5_matrix(report, &m);
+            m.ctr = CTR_CYCLES;
+            t5_matrix(report, &m);
+        }
+    printf("\n");
+    if (pair >= 0) {
+        emit_pair_ratio(report, "  Reference vs de Bruijn 32: ", "Reference vs de Bruijn 32",
+                        pair, "");
+        print_pair_cost(report, pair);
+    }
+    t5_notes(report, p);
 }
 
 static void run_test5(FILE *report)
 {
     seed_test(5);
-    const size_t len = size;
-    printf("TEST 5 — Pattern Learnability  (de Bruijn k=%d..%d vs random 50%%, %zu×%u reps)\n",
-           DB_MIN_ORDER, DB_MAX_ORDER, len, reps);
-    printf("  %s\n\n", DB_DESC);
-    if (!test5_size_ok(len)) {
-        char reason[96];
-        snprintf(reason, sizeof reason,
-                 "--size %zu is not a multiple of %u (whole de Bruijn periods are required).",
-                 len, DB_MAX_PERIOD);
-        emit_skip(report, DB_TITLE, reason);
-        return;
-    }
+    const T5Profile *p = &t5_profiles[profile];
+    T5Row t[T5_MAX_ROWS];
+    const int n = t5_rows(p, t);
+    const int measured = t5_number(t, n);
+    printf("TEST 5 — Pattern Learnability Matrix  (%s profile: %d rows, %d measured)\n",
+           profile_names[profile], n, measured);
+    printf("  %s\n\n", T5_DESC);
+    for (int i = 0; i < n; i++) t5_label(&t[i], t5_labels[i], sizeof t5_labels[i]);
 
-    u8 *buf = malloc(len);
-    u8 *rand_buf = malloc(len);
-    if (!buf || !rand_buf) { perror("malloc"); exit(1); }
-    const Result none = {0};
-    ReportRow rows[DB_ORDERS + 1];
-    for (int i = 0; i <= DB_ORDERS; i++) {
-        rows[i].label = db_labels[i];
-        rows[i].r     = none;
-        rows[i].work  = NULL;
-    }
-    int pairs[2] = { -1, -1 };
-    const int ok = measure_patterns(buf, rand_buf, len, rows, pairs);
-    free(buf);
-    free(rand_buf);
-    if (!ok) {
+    ReportRow *rows = calloc((size_t)(measured ? measured : 1), sizeof *rows);
+    Work *works = calloc((size_t)(measured ? measured : 1), sizeof *works);
+    if (!rows || !works) { perror("calloc"); exit(1); }
+    for (int i = 0; i < n; i++)
+        if (t[i].skip == T5_MEASURED) rows[t[i].variant].label = t5_labels[i];
+    int pair = -1;
+    if (!t5_measure_all(t, n, rows, works, &pair)) {
         sanity_failed = 1;
+        free(rows);
+        free(works);
         return;
     }
-    u64 sink = 0;
-    for (int i = 0; i <= DB_ORDERS; i++) sink += rows[i].r.result;
-    anti_dce_sink(sink);
-
-    const Work work = { (u64)len * reps, "elem" };
-    emit_rows(report, DB_TITLE, DB_DESC, rows, DB_ORDERS + 1, &work);
-    print_test5_summary(report, rows, &work, len, pairs);
+    if (measured) emit_rows(report, T5_TITLE, T5_DESC, rows, measured, &works[0]);
+    t5_emit_skipped(report, t, n, measured);
+    t5_summary(report, t, n, rows, p, pair);
+    free(rows);
+    free(works);
     printf("\n");
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
  *
- *  TEST 6 — Correlation Distance: correlated vs independent branch  (opt-in)
+ *  TEST 6 — Loop Exits: one counted loop over many trip counts  (opt-in)
  *
- *  Each block runs branch A on a random outcome, then d filler branches with
- *  a constant outcome, then branch B.  In the correlated row B's outcome equals
- *  A's, so a predictor whose history still reaches A can learn B; in the
- *  reference row B is independently random.  The pair's miss difference
- *  isolates B.  d counts filler iterations, not history bits (each adds a
- *  filler branch and the inner back-edge), so these are results for this
- *  kernel, not a history length.
+ *  loop_exit(c, loops) runs an inner loop of c iterations, loops times.
+ *  The trip count is a run-time argument, so every count uses the same
+ *  inner loop branch (taken c − 1 times, not taken once per loop) and the
+ *  same body.  loop_exit_body2 is the same loop with a second body shape,
+ *  a separately identified control.  Up to revision 3, Test 6 was
+ *  Correlation Distance; those results keep that identity.
  *
  * ═══════════════════════════════════════════════════════════════════════════ */
 
-#define D6_TITLE "Test 6 — Correlation Distance"
-#define D6_DESC  "Branch B repeats branch A's random outcome after d constant filler branches; reference rows make B independently random."
+#define T6_TITLE "Test 6 — Loop Exits"
+#define T6_DESC  "One counted inner loop, same branch address for every trip count C; work is reported per completed loop and per inner iteration."
+#define T6_MAX_ROWS 200
+#define T6_CONSTRUCTION "Construction: one inner loop branch (dec/jnz; subs/b.ne on AArch64) " \
+    "serves every count, taken C−1 times and not taken once per loop; misses per loop " \
+    "include the outer loop branch and the call. Loop-count limits seen here describe " \
+    "this kernel on this machine, not a predictor's capacity."
 
-static const char *const d6_labels[] = {
-    "d=   4 correlated", "d=   4 random B", "d=   8 correlated", "d=   8 random B",
-    "d=  16 correlated", "d=  16 random B", "d=  32 correlated", "d=  32 random B",
-    "d=  64 correlated", "d=  64 random B", "d= 128 correlated", "d= 128 random B",
-    "d= 256 correlated", "d= 256 random B", "d= 512 correlated", "d= 512 random B",
-    "d=1024 correlated", "d=1024 random B",
-};
-CHECK_LEN(d6_labels_len_check, d6_labels, 2 * D6_DISTS);
+/* The whole body is one asm block, as in the data-branch kernels: the
+ * exits for no loops or a zero count, the outer loop and the inner loop.
+ * LOOP_EXIT_ASM(body) is that block with the inner loop's body; both
+ * kernels share it so their loop control is the same instructions. */
+#if KERNEL_ASM
+#  if defined(__x86_64__)
+#    define LOOP_EXIT_ASM(body)                                           \
+    __asm__ __volatile__(                                                 \
+        "test %[l], %[l]\n\t"                                             \
+        "jz 4f\n\t"                                                       \
+        "test %k[c], %k[c]\n\t"                                           \
+        "jz 4f\n"                                                         \
+        "1:\n\t"                                                          \
+        "mov %k[c], %k[i]\n"                                              \
+        "2:\n\t"                                                          \
+        body                                                              \
+        "dec %[i]\n\t"                                                    \
+        "jnz 2b\n\t"                 /* <── THE inner loop branch */      \
+        "dec %[l]\n\t"                                                    \
+        "jnz 1b\n"                                                        \
+        "4:"                                                              \
+        : [acc] "+r"(acc), [i] "=&r"(i), [l] "+r"(loops)                  \
+        : [c] "r"(c)                                                      \
+        : "cc")
+#    define LOOP_BODY1 "inc %[acc]\n\t"
+#    define LOOP_BODY2 "add %[i], %[acc]\n\tinc %[acc]\n\t"
+#  else
+#    define LOOP_EXIT_ASM(body)                                           \
+    __asm__ __volatile__(                                                 \
+        "cbz %[l], 4f\n\t"                                                \
+        "cbz %w[c], 4f\n"                                                 \
+        "1:\n\t"                                                          \
+        "mov %w[i], %w[c]\n"                                              \
+        "2:\n\t"                                                          \
+        body                                                              \
+        "subs %[i], %[i], #1\n\t"                                         \
+        "b.ne 2b\n\t"                /* <── THE inner loop branch */      \
+        "subs %[l], %[l], #1\n\t"                                         \
+        "b.ne 1b\n"                                                       \
+        "4:"                                                              \
+        : [acc] "+r"(acc), [i] "=&r"(i), [l] "+r"(loops)                  \
+        : [c] "r"(c)                                                      \
+        : "cc")
+#    define LOOP_BODY1 "add %[acc], %[acc], #1\n\t"
+#    define LOOP_BODY2 "add %[acc], %[acc], %[i]\n\tadd %[acc], %[acc], #1\n\t"
+#  endif
+#endif
 
 __attribute__((noinline))
-static u64 correlate_distance(const u8 *a, const u8 *b, const u8 *fill,
-                              size_t n_blocks, unsigned d, unsigned n_passes)
+static u64 loop_exit(unsigned c, u64 loops)
 {
     u64 acc = 0;
-    for (unsigned p = 0; p < n_passes; p++)
-        for (size_t i = 0; i < n_blocks; i++) {
-            if (a[i]) acc += 1;              /* branch A */
-            for (unsigned j = 0; j < d; j++)
-                if (fill[j]) acc += 2;       /* filler branches */
-            if (b[i]) acc += 3;              /* branch B: a copy of A, or random */
+#if KERNEL_ASM
+    u64 i;
+    LOOP_EXIT_ASM(LOOP_BODY1);
+#else
+    if (c == 0) return 0;   /* else GCC keeps an empty outer loop for c = 0 */
+    for (u64 l = 0; l < loops; l++)
+        for (unsigned i = c; i != 0; i--) {
+            acc++;
+            __asm__ __volatile__("" : "+r"(acc));   /* no closed form */
         }
+#endif
     return acc;
 }
 
-/* Even the longest distance gets D6_MIN_BLOCKS blocks per pass.  Which
- * distances are long enough for a "Correlation used" figure is decided
- * separately, by D6_MIN_SAMPLE. */
-static int test6_size_ok(size_t len, unsigned r)
+/* loop_exit with a second body: acc += i, then acc += 1. */
+__attribute__((noinline))
+static u64 loop_exit_body2(unsigned c, u64 loops)
 {
-    return len >= D6_MIN_BLOCKS &&
-           (u64)len * r / (D6_MAX_DIST + 2) >= D6_MIN_BLOCKS;
-}
-
-/* Splits a budget of `total` branches over blocks of d + 2: as many blocks
- * as fit (at most len), then whole passes over them.  The rest of the
- * budget is left unused. */
-static void d6_layout(u64 total, size_t len, unsigned d, size_t *blocks, unsigned *passes)
-{
-    const u64 per_block = (u64)d + 2;
-    const u64 fit = total / per_block;
-    *blocks = fit < len ? (size_t)fit : len;
-    /* test6_size_ok() guarantees blocks > 0; the guard is for the analyzer. */
-    *passes = *blocks ? (unsigned)(total / (per_block * *blocks)) : 0;
-}
-
-/* One distance's layout, and the work each of its two rows does. */
-typedef struct {
-    size_t   blocks;     /* per pass */
-    unsigned passes;
-    Work     work;       /* blocks × passes, unit "block" */
-    int      pair;       /* pair_info[] index of its two rows */
-} D6Point;
-
-/* Misses the correlated row avoided per valid pair, as a percentage of the
- * 0.5 misses per block that a random B costs; clamped to 0–100%.  Needs
- * s->valid and the miss counter. */
-static double correlation_used_pct(const PairStats *s, u64 blocks_run)
-{
-    const double avoided = s->delta[CTR_MISSES] / (double)s->valid;
-    const double pct = 100.0 * avoided / (0.5 * (double)blocks_run);
-    if (pct < 0) return 0;
-    if (pct > 100) return 100;
-    return pct;
-}
-
-/* Measures each distance's correlated row (B a copy of A) and reference row
- * (B random), recording each distance's layout in pts[] and pointing both
- * of its rows at that work. */
-static void measure_distances(const u8 *a, u8 *b_corr, u8 *b_ref, size_t len, u64 total,
-                              ReportRow rows[2 * D6_DISTS], D6Point pts[D6_DISTS])
-{
-    u8 fill[D6_MAX_DIST];
-    memset(fill, 1, sizeof fill);
-    for (int i = 0; i < D6_DISTS; i++) {
-        const unsigned d = (unsigned)D6_MIN_DIST << i;
-        D6Point *pt = &pts[i];
-        d6_layout(total, len, d, &pt->blocks, &pt->passes);
-        pt->work.count = (u64)pt->blocks * pt->passes;
-        pt->work.unit  = "block";
-        rows[2 * i].work = &pt->work;
-        rows[2 * i + 1].work = &pt->work;
-        const size_t blocks = pt->blocks;
-        const unsigned passes = pt->passes;
-        memcpy(b_corr, a, blocks);
-        fill_random_bits(b_ref, blocks, test_seed(6, 0, 1));
-        log_input(2 * i, b_corr, blocks, 0, 0);
-        log_input(2 * i + 1, b_ref, blocks, 0, 0);
-        MEASURE_PAIR(rows[2 * i].r, 2 * i, correlate_distance(a, b_corr, fill, blocks, d, passes),
-                     rows[2 * i + 1].r, 2 * i + 1,
-                     correlate_distance(a, b_ref, fill, blocks, d, passes), pt->pair);
-    }
-}
-
-/* Per distance, how much of B's randomness the correlation removed, and the
- * largest d at 90% or more; needs the miss counter on every row.  These are
- * descriptive thresholds, not a measured history length.  A distance with
- * fewer than D6_MIN_SAMPLE blocks per pass shows n/a: its random sequences
- * repeat so often that a predictor may learn them, which would make B
- * predictable without A. */
-static void print_correlation_used(FILE *report, const D6Point *pts)
-{
-    char list[256] = "";
-    size_t used = 0;
-    unsigned best = 0;
-    int evaluated = 0;
-    int counted = 0;   /* distances whose pair has valid miss counts */
-    int short_na = 0;  /* distances n/a because their sample is too short */
-    for (int i = 0; i < D6_DISTS; i++) {
-        const unsigned d = (unsigned)D6_MIN_DIST << i;
-        char entry[32];
-        const PairStats s = pair_stats(pts[i].pair);
-        const int has_misses = s.valid && ((s.open_mask >> CTR_MISSES) & 1u);
-        counted += has_misses;
-        if (!has_misses || pts[i].blocks < D6_MIN_SAMPLE) {
-            short_na += has_misses;
-            snprintf(entry, sizeof entry, "d=%u n/a", d);
-        } else {
-            const double pct = correlation_used_pct(&s, pts[i].work.count);
-            snprintf(entry, sizeof entry, "d=%u %.0f%%", d, pct);
-            evaluated++;
-            if (pct >= 90.0) best = d;
+    u64 acc = 0;
+#if KERNEL_ASM
+    u64 i;
+    LOOP_EXIT_ASM(LOOP_BODY2);
+#else
+    if (c == 0) return 0;   /* else GCC keeps an empty outer loop for c = 0 */
+    for (u64 l = 0; l < loops; l++)
+        for (unsigned i = c; i != 0; i--) {
+            acc += (u64)i + 1;
+            __asm__ __volatile__("" : "+r"(acc));   /* no closed form */
         }
-        list_append(list, sizeof list, &used, entry);
-    }
-    if (!counted) return;   /* no miss counts at all: no summary */
-    char best_d[16];
-    snprintf(best_d, sizeof best_d, "%u", best);
-    const char *shown = "n/a";
-    if (evaluated) shown = best ? best_d : "none";
-    printf("  → Correlation used: %s\n  → Largest d with ≥ 90%%: %s\n", list, shown);
-    if (report)
-        fprintf(report, "**Correlation used:** %s\n\n**Largest d with ≥ 90%%:** %s\n\n",
-                list, shown);
-    if (short_na) {
-        printf("  → n/a: fewer than %d blocks per pass, so a predictor may learn the sequences\n",
-               D6_MIN_SAMPLE);
-        if (report)
-            fprintf(report, "_n/a: fewer than %d blocks per pass, so a predictor may "
-                            "learn the sequences._\n\n", D6_MIN_SAMPLE);
-    }
+#endif
+    return acc;
 }
 
-/* Test 6's summary lines: the effective cost per additional miss from the
- * d = 4 pair (same work, only B's predictability differs) when its sample
- * is long enough, and the correlation used per distance.  Each pair decides
- * from its own trials whether it has usable counts, so one failed median
- * row cannot hide the other distances. */
-static void print_test6_summary(FILE *report, const D6Point *pts)
+/* Trip counts per profile.  The standard list was frozen from the
+ * i5-8350U and Raspberry Pi 4 pilots (README, Profile choices): dense
+ * where either machine's misses per loop change; research adds every
+ * count 1–160. */
+static const unsigned t6_counts_quick[] = { 1, 2, 4, 16, 64, 256 };
+static const unsigned t6_counts_standard[] = {
+    1, 2, 3, 4, 8, 16, 32, 34, 35, 36, 40, 44, 48, 64, 74, 75, 92, 94, 96, 256,
+};
+static const unsigned t6_counts_research_tail[] = { 192, 256, 384, 512 };
+#define T6_RESEARCH_DENSE 160
+#define T6_N_STANDARD ((int)(sizeof t6_counts_standard / sizeof t6_counts_standard[0]))
+
+/* One Test 6 row: trip count, body shape (1 or 2) and loops run. */
+typedef struct {
+    unsigned c;
+    int      body;
+    u64      loops;
+} T6Row;
+
+/* Inner iterations per row (loops = budget / C). */
+static u64 t6_budget(void)
 {
-    if (pts[0].blocks >= D6_MIN_SAMPLE)
-        print_pair_cost(report, pts[0].pair);
-    print_correlation_used(report, pts);
+    return profile == PROFILE_QUICK ? 1ULL << 18 : 1ULL << 24;
 }
+
+static int t6_add(T6Row *rows, int n, unsigned c, int body)
+{
+    rows[n].c = c;
+    rows[n].body = body;
+    rows[n].loops = t6_budget() / c;
+    return n + 1;
+}
+
+/* The profile's rows in measurement order; returns how many. */
+static int t6_rows(T6Row rows[T6_MAX_ROWS])
+{
+    int n = 0;
+    if (profile == PROFILE_QUICK) {
+        for (size_t i = 0; i < sizeof t6_counts_quick / sizeof t6_counts_quick[0]; i++)
+            n = t6_add(rows, n, t6_counts_quick[i], 1);
+    } else if (profile == PROFILE_STANDARD) {
+        for (int i = 0; i < T6_N_STANDARD; i++)
+            n = t6_add(rows, n, t6_counts_standard[i], 1);
+    } else {
+        for (unsigned c = 1; c <= T6_RESEARCH_DENSE; c++)
+            n = t6_add(rows, n, c, 1);
+        for (size_t i = 0; i < sizeof t6_counts_research_tail / sizeof t6_counts_research_tail[0]; i++)
+            n = t6_add(rows, n, t6_counts_research_tail[i], 1);
+        for (int i = 0; i < T6_N_STANDARD; i++)
+            n = t6_add(rows, n, t6_counts_standard[i], 2);
+    }
+    return n;
+}
+
+/* What a row's kernel returns, computed without the kernel. */
+static u64 t6_reference(const T6Row *t)
+{
+    const u64 c = t->c;
+    return t->body == 1 ? t->loops * c : t->loops * (c * (c + 1) / 2 + c);
+}
+
+/* Measures one row and records its parameters. */
+static void measure_loop(int v, const T6Row *t, ReportRow *row, Work *work)
+{
+    const unsigned c = t->c;
+    const u64 loops = t->loops;
+    log_param(v, "C", c);
+    log_param(v, "loops", loops);
+    log_param(v, "iters", (u64)c * loops);
+    log_param(v, "body", (u64)t->body);
+    work->count = loops;
+    work->unit  = "loop";
+    row->work = work;
+    if (t->body == 1)
+        MEASURE(row->r, v, loop_exit(c, loops));
+    else
+        MEASURE(row->r, v, loop_exit_body2(c, loops));
+    check_result("Test 6 loop", row->r.result, t6_reference(t));
+}
+
+/* A curve cell: value / per with three decimals, or "–" without the counter. */
+static void curve_cell(char *buf, size_t n, const Result *r, int ctr, u64 per)
+{
+    if (result_has(r, ctr) && per)
+        snprintf(buf, n, "%.3f", (double)r->counts[ctr] / (double)per);
+    else
+        snprintf(buf, n, "–");
+}
+
+/* The loop-exit curve: per row, cycles per inner iteration and misses per
+ * completed loop, then how the loop is built. */
+static void emit_loop_curve(FILE *report, const ReportRow *rows, const T6Row *t, int n)
+{
+    printf("\n  Loop-exit curve:\n  %-14s %4s %12s %10s %12s %12s\n",
+           "Variant", "C", "Iterations", "Loops", "Cycles/iter", "Misses/loop");
+    if (report)
+        fprintf(report, "**Loop-exit curve:**\n\n"
+                        "| Variant | C | Iterations | Loops | Cycles/iter | Misses/loop |\n"
+                        "|---|---:|---:|---:|---:|---:|\n");
+    for (int i = 0; i < n; i++) {
+        char cyc[32];
+        char mis[32];
+        const u64 iters = (u64)t[i].c * t[i].loops;
+        curve_cell(cyc, sizeof cyc, &rows[i].r, CTR_CYCLES, iters);
+        curve_cell(mis, sizeof mis, &rows[i].r, CTR_MISSES, t[i].loops);
+        printf("  %-14s %4u %12" PRIu64 " %10" PRIu64 " %12s %12s\n",
+               rows[i].label, t[i].c, iters, t[i].loops, cyc, mis);
+        if (report) {
+            fputs("| ", report);
+            fputs_collapsed(report, rows[i].label);
+            fprintf(report, " | %u | %" PRIu64 " | %" PRIu64 " | %s | %s |\n",
+                    t[i].c, iters, t[i].loops, cyc, mis);
+        }
+    }
+    printf("\n  → %s\n", T6_CONSTRUCTION);
+    if (report) fprintf(report, "\n_%s_\n\n", T6_CONSTRUCTION);
+}
+
+/* Row labels; static because the variant table keeps pointers to them. */
+static char t6_labels[T6_MAX_ROWS][24];
 
 static void run_test6(FILE *report)
 {
     seed_test(6);
-    const size_t len = size;
-    const unsigned r = reps;
-    printf("TEST 6 — Correlation Distance  (d=%d..%d, budget %zu×%u branches per row)\n",
-           D6_MIN_DIST, D6_MAX_DIST, len, r);
-    printf("  %s\n\n", D6_DESC);
-    if (!test6_size_ok(len, r)) {
-        char reason[96];
-        snprintf(reason, sizeof reason,
-                 "Test 6 needs --size ≥ %d and --size × --reps ≥ %d.",
-                 D6_MIN_BLOCKS, D6_MIN_BLOCKS * (D6_MAX_DIST + 2));
-        emit_skip(report, D6_TITLE, reason);
-        return;
-    }
+    T6Row t[T6_MAX_ROWS];
+    const int n = t6_rows(t);
+    printf("TEST 6 — Loop Exits  (%s profile: %d rows, %" PRIu64 " inner iterations per row)\n",
+           profile_names[profile], n, t6_budget());
+    printf("  %s\n\n", T6_DESC);
 
-    u8 *a = malloc(len);
-    u8 *b_corr = malloc(len);
-    u8 *b_ref = malloc(len);
-    if (!a || !b_corr || !b_ref) { perror("malloc"); exit(1); }
-    fill_random_bits(a, len, test_seed(6, 0, 0));
+    /* calloc: GCC 13 cannot see that the loop below sets every row. */
+    ReportRow *rows = calloc((size_t)n, sizeof *rows);
+    Work *works = calloc((size_t)n, sizeof *works);
+    if (!rows || !works) { perror("calloc"); exit(1); }
     const Result none = {0};
-    ReportRow rows[2 * D6_DISTS];
-    D6Point pts[D6_DISTS];
-    for (int i = 0; i < 2 * D6_DISTS; i++) {
-        rows[i].label = d6_labels[i];
+    for (int i = 0; i < n; i++) {
+        snprintf(t6_labels[i], sizeof t6_labels[i],
+                 t[i].body == 1 ? "C=%4u" : "C=%4u body 2", t[i].c);
+        rows[i].label = t6_labels[i];
         rows[i].r     = none;
-        rows[i].work  = NULL;   /* set by measure_distances() */
+        measure_loop(i, &t[i], &rows[i], &works[i]);
     }
-    measure_distances(a, b_corr, b_ref, len, (u64)len * r, rows, pts);
-    free(a);
-    free(b_corr);
-    free(b_ref);
-    u64 sink = 0;
-    for (int i = 0; i < 2 * D6_DISTS; i++) sink += rows[i].r.result;
-    anti_dce_sink(sink);
-
-    emit_rows(report, D6_TITLE, D6_DESC, rows, 2 * D6_DISTS, &pts[0].work);
-    print_test6_summary(report, pts);
+    emit_rows(report, T6_TITLE, T6_DESC, rows, n, &works[0]);
+    emit_loop_curve(report, rows, t, n);
+    free(rows);
+    free(works);
     printf("\n");
+}
+
+/* Each test's identity in the export: test numbers are reused across
+ * revisions (Test 6 was Correlation Distance up to revision 3), so the id
+ * says which test a number means. */
+typedef struct {
+    const char *id;
+    int         revision;
+    const char *title;
+} TestDesc;
+
+static const TestDesc test_descs[] = {
+    { "threshold-sum",        1, "Test 1 — Threshold Sum"         },
+    { "bias-ordering",        1, "Test 2 — Bias and Ordering"     },
+    { "indirect-dispatch",    1, "Test 3 — Indirect Dispatch"     },
+    { "branch-vs-branchless", 1, "Test 4 — Branch vs. Branchless" },
+    { "pattern-matrix",       1, "Test 5 — Pattern Learnability Matrix" },
+    { "loop-exits",           1, "Test 6 — Loop Exits"            },
+};
+CHECK_LEN(test_descs_len_check, test_descs, NUM_TESTS);
+
+/* Measured variant streams of test n (a variant in two pairs counts
+ * twice), for reserve_trials(). */
+static int test_streams(int n)
+{
+    static const int streams[NUM_TESTS] = {
+        2,                    /* Test 1: one pair */
+        5 * 4 + 2,            /* Test 2: two pairs per bias, two constants */
+        2 * T3_COUNTS,        /* Test 3: one pair per target count */
+        6,                    /* Test 4: three pairs */
+        0,                    /* Test 5: counted below, per profile */
+        0,                    /* Test 6: counted below, per profile */
+    };
+    if (n == 5) {   /* every measured row is one stream (the pair's two included) */
+        T5Row rows[T5_MAX_ROWS];
+        const int k = t5_rows(&t5_profiles[profile], rows);
+        return t5_number(rows, k);
+    }
+    if (n == 6) {
+        T6Row rows[T6_MAX_ROWS];
+        return t6_rows(rows);
+    }
+    return streams[n - 1];
 }
 
 static int test_selected(int n)
@@ -2396,7 +3255,7 @@ static int test_selected(int n)
  * .github/scripts/check_export.py does exactly that.  u64 values are bare
  * integers, doubles use %.17g, and anything absent is null.
  * ───────────────────────────────────────────────────────────────────────── */
-#define JSON_SCHEMA 1
+#define JSON_SCHEMA 2
 
 /* What each kernel's code is declared to contain.  check_kernels.sh
  * --counts measures the same fields from the binary; -1 is "not declared".
@@ -2423,9 +3282,18 @@ typedef struct {
 static const KernelDesc kernel_descs[] = {
     { KERNEL(sum_threshold, 2, KERNEL_BACKEND),   "elem",  1, 0, 2, ASM_TAKEN_WHEN, "1,4" },
     { KERNEL(sum_branchless, 1, "c"),             "elem",  0, 0, 1, NULL,           "4"   },
-    { KERNEL(count_decisions, 2, KERNEL_BACKEND), "elem",  1, 0, 2, ASM_TAKEN_WHEN, "2,5" },
+    { KERNEL(count_decisions, 2, KERNEL_BACKEND), "elem",  1, 0, 2, ASM_TAKEN_WHEN, "2"   },
+    { KERNEL(pattern_sites_1, 1, KERNEL_BACKEND), "branch", 1, 0, 2, ASM_TAKEN_WHEN, "5"  },
+#if KERNEL_ASM
+    { KERNEL(pattern_sites_4, 1, KERNEL_BACKEND),   "branch", 4,   0, 5,   ASM_TAKEN_WHEN, "5" },
+    { KERNEL(pattern_sites_16, 1, KERNEL_BACKEND),  "branch", 16,  0, 17,  ASM_TAKEN_WHEN, "5" },
+    { KERNEL(pattern_sites_64, 1, KERNEL_BACKEND),  "branch", 64,  0, 65,  ASM_TAKEN_WHEN, "5" },
+    { KERNEL(pattern_sites_256, 1, KERNEL_BACKEND), "branch", 256, 0, 257, ASM_TAKEN_WHEN, "5" },
+    { KERNEL(pattern_sites_512, 1, KERNEL_BACKEND), "branch", 512, 0, 513, ASM_TAKEN_WHEN, "5" },
+#endif
     { KERNEL(dispatch_indexed, 1, "c"),           "call",  0, 1, 2, NULL,           "3"   },
-    { KERNEL(correlate_distance, 1, "c"),         "block", 3, 0, 2, NULL,           "6"   },
+    { KERNEL(loop_exit, 1, KERNEL_BACKEND),       "iter",  0, 0, 1, NULL,           "6"   },
+    { KERNEL(loop_exit_body2, 1, KERNEL_BACKEND), "iter",  0, 0, 1, NULL,           "6"   },
 };
 #undef KERNEL
 
@@ -2642,6 +3510,7 @@ static void write_meta(FILE *f)
             strstr(BUILD_FLAGS, "mbranches-within-32B-boundaries") ? "jcc-32B" : "undeclared",
             base_seed);
     write_tests_meta(f);
+    fprintf(f, ",\"profile\":\"%s\"", profile_names[profile]);
     fprintf(f, ",\"size\":%zu,\"reps\":%u,\"trials\":%d,\"training_runs\":%d,"
                "\"schedule\":\"AB/BA\"", size, reps, trial_count(), TRAIN_RUNS);
     write_affinity_meta(f);
@@ -2698,6 +3567,22 @@ static void collapse_spaces(const char *s, char *out, size_t cap)
     out[n] = '\0';
 }
 
+/* A variant's parameters as a JSON object, or null without any. */
+static void write_params(FILE *f, const VariantInfo *v)
+{
+    if (!v->n_params) {
+        fputs("null", f);
+        return;
+    }
+    fputc('{', f);
+    for (int i = 0; i < v->n_params; i++) {
+        if (i) fputc(',', f);
+        json_string(f, v->param_key[i]);
+        fprintf(f, ":%" PRIu64, v->param_val[i]);
+    }
+    fputc('}', f);
+}
+
 static void write_variants(FILE *f)
 {
     for (int i = 0; i < variant_count; i++) {
@@ -2724,6 +3609,8 @@ static void write_variants(FILE *f)
         fputs(",\"input_hash\":", f);
         if (v->has_input) fprintf(f, "%" PRIu64, v->input_hash);
         else fputs("null", f);
+        fputs(",\"params\":", f);
+        write_params(f, v);
         fputs("}\n", f);
     }
 }
@@ -2746,14 +3633,19 @@ static void write_trials(FILE *f)
         const TrialRecord *t = &trial_log[i];
         fprintf(f, "{\"type\":\"trial\",\"test\":%d,\"variant\":%d,\"pair\":", t->test, t->variant);
         json_int(f, t->pair >= 0, t->pair);
-        fprintf(f, ",\"seq\":%d,\"trial\":%d,\"train_runs\":%d,\"time_ms\":%.17g,"
+        fprintf(f, ",\"seq\":%d,\"trial\":%d,\"train_runs\":", t->seq, t->trial);
+        json_int(f, !t->has_exposure, TRAIN_RUNS);   /* Test 5 trains by exposure */
+        fprintf(f, ",\"time_ms\":%.17g,"
                    "\"result\":%" PRIu64 ",\"perf_status\":\"%s\",\"enabled_ns\":%" PRIu64
                    ",\"running_ns\":%" PRIu64 ",\"counts\":",
-                t->seq, t->trial, TRAIN_RUNS, t->r.time_ms, t->r.result,
+                t->r.time_ms, t->r.result,
                 perf_status_name(t->r.perf_status), t->r.enabled_ns, t->r.running_ns);
         write_counts(f, &t->r, t->r.counts);
         fputs(",\"raw_counts\":", f);
         write_counts(f, &t->r, t->r.raw_counts);
+        fputs(",\"exposure_before\":", f);
+        if (t->has_exposure) fprintf(f, "%" PRIu64, t->exposure_before);
+        else fputs("null", f);
         fputs("}\n", f);
     }
 }
@@ -2783,9 +3675,24 @@ static void write_pairs(FILE *f)
     }
 }
 
+/* One record per selected test: its number, id, revision and title. */
+static void write_tests(FILE *f)
+{
+    for (int n = 1; n <= NUM_TESTS; n++) {
+        if (!test_selected(n)) continue;
+        const TestDesc *d = &test_descs[n - 1];
+        fprintf(f, "{\"type\":\"test\",\"test\":%d,\"id\":", n);
+        json_string(f, d->id);
+        fprintf(f, ",\"revision\":%d,\"title\":", d->revision);
+        json_string(f, d->title);
+        fputs("}\n", f);
+    }
+}
+
 static void write_export(FILE *f)
 {
     write_meta(f);
+    write_tests(f);
     write_kernels(f);
     write_variants(f);
     write_trials(f);
@@ -2871,15 +3778,15 @@ static void print_usage(const char *prog)
            "  -t, --test <N>       run only test N (1–%d); repeat to run several\n"
            "                       (default: tests 1–4; tests 5–6 run only when selected)\n"
            "      --hard           run all tests, including the hard tests 5 and 6\n"
-           "      --size <N>       elements per array (tests 1/2/4/5/6) and calls\n"
-           "                       per trial (test 3); K/M suffixes allowed\n"
-           "                       (default: %u = 4M, max: %lu = 1024M;\n"
-           "                       test 5 needs a multiple of 2048; test 6 needs\n"
-           "                       size ≥ 64 and size × reps ≥ 65664)\n"
-           "      --reps <N>       passes over the array per trial, tests 1/2/4/5;\n"
-           "                       scales test 6's branch budget with --size\n"
+           "      --size <N>       elements per array (tests 1/2/4) and calls per\n"
+           "                       trial (test 3); K/M suffixes allowed\n"
+           "                       (default: %u = 4M, max: %lu = 1024M); tests 5\n"
+           "                       and 6 take their sizes from --profile\n"
+           "      --reps <N>       passes over the array per trial, tests 1/2/4\n"
            "                       (default: %u, max: %lu)\n"
-           "      --json <file>    write every trial and summary as JSON Lines (schema 1)\n"
+           "      --profile <P>    quick, standard or research: the grids of tests 5\n"
+           "                       and 6 (default: standard)\n"
+           "      --json <file>    write every trial and summary as JSON Lines (schema 2)\n"
            "      --cpu <N>        pin the benchmark to CPU N (0–1023) before measuring\n"
            "      --seed <N>       base seed for all test inputs (default: 16045690984503054900)\n"
            "  -h, --help           show this help\n",
@@ -2939,8 +3846,20 @@ static int apply_option(int argc, char **argv, int *i, const char **out_path)
     return apply_run_option(argc, argv, i, arg);
 }
 
+/* Sets profile from its name; prints an error and returns 0 if unknown. */
+static int parse_profile(const char *s)
+{
+    for (int p = 0; p < (int)(sizeof profile_names / sizeof profile_names[0]); p++) {
+        if (strcmp(s, profile_names[p]) != 0) continue;
+        profile = (Profile)p;
+        return 1;
+    }
+    fprintf(stderr, "Invalid profile: %s (must be quick, standard or research)\n", s);
+    return 0;
+}
+
 /* apply_option()'s options that set up the run around the tests: --json,
- * --cpu and --seed.  Same return convention. */
+ * --cpu, --profile and --seed.  Same return convention. */
 static int apply_run_option(int argc, char **argv, int *i, const char *arg)
 {
     unsigned long v;
@@ -2952,6 +3871,10 @@ static int apply_run_option(int argc, char **argv, int *i, const char *arg)
         if (!option_number(argc, argv, i, "CPU number", 0, MAX_CPU, &v)) return 1;
         cpu_requested = (int)v;
         return -1;
+    }
+    if (is_opt(arg, NULL, "--profile")) {
+        const char *val = option_value(argc, argv, i, arg, "profile");
+        return val && parse_profile(val) ? -1 : 1;
     }
     if (is_opt(arg, NULL, "--seed")) {
         const char *val = option_value(argc, argv, i, arg, "seed");
@@ -3010,6 +3933,7 @@ static void print_banner(const char *tests_list)
     printf("  Array size:      %10zu elements\n", size);
     printf("  Repetitions:     %10u per trial\n", reps);
     printf("  Revision:        %10d\n", BENCH_REVISION);
+    printf("  Profile:         %s\n", profile_names[profile]);
     if (seed_given)
         printf("  Seed:            %20" PRIu64 "\n", base_seed);
     if (trials > 1)
@@ -3037,7 +3961,7 @@ static void print_banner(const char *tests_list)
     }
     printf("  Compiler:        %s\n", COMPILER_VERSION);
     printf("  Kernels:         %s\n", KERNEL_ASM
-           ? KERNEL_BACKEND " (Tests 1, 2, 4 and 5 branch kernels)"
+           ? KERNEL_BACKEND " (the branch kernels of Tests 1, 2 and 4–6)"
            : "C only (branches depend on the compiler)");
     if (BUILD_FLAGS[0])
         printf("  Build flags:     %s\n", BUILD_FLAGS);
@@ -3059,9 +3983,10 @@ static void write_report_header(FILE *report, const char *tests_list)
     fprintf(report, "## %s\n\n", cpu);
     fprintf(report, "_%s_\n\n", date);
     fprintf(report, "_Benchmark revision %d._\n\n", BENCH_REVISION);
+    fprintf(report, "_Profile: %s._\n\n", profile_names[profile]);
     fprintf(report, "%s\n\n", KERNEL_ASM
-            ? "_Kernels: " KERNEL_BACKEND " for the data-branch kernels of Tests 1, 2, 4 "
-              "and 5; the other kernels are C._"
+            ? "_Kernels: " KERNEL_BACKEND " for the branch kernels of Tests 1, 2 and 4–6; "
+              "the other kernels are C._"
             : "_Kernels: C only; their branches depend on the compiler (check with "
               "check_kernels.sh)._");
     if (seed_given)
@@ -3177,14 +4102,21 @@ static int close_output(FILE *f)
     return failed;
 }
 
+/* begin_test() plus room in the trial log for the test's trials. */
+static void start_test(int n)
+{
+    begin_test(n);
+    reserve_trials(test_streams(n));
+}
+
 static void run_selected_tests(FILE *report)
 {
-    if (test_selected(1)) { begin_test(1); run_test1(report); }
-    if (test_selected(2)) { begin_test(2); run_test2(report); }
-    if (test_selected(3)) { begin_test(3); run_test3(report); }
-    if (test_selected(4)) { begin_test(4); run_test4(report); }
-    if (test_selected(5)) { begin_test(5); run_test5(report); }
-    if (test_selected(6)) { begin_test(6); run_test6(report); }
+    if (test_selected(1)) { start_test(1); run_test1(report); }
+    if (test_selected(2)) { start_test(2); run_test2(report); }
+    if (test_selected(3)) { start_test(3); run_test3(report); }
+    if (test_selected(4)) { start_test(4); run_test4(report); }
+    if (test_selected(5)) { start_test(5); run_test5(report); }
+    if (test_selected(6)) { start_test(6); run_test6(report); }
 }
 
 /* After a result mismatch (sanity_failed), says so where the numbers are

@@ -37,6 +37,14 @@ expect 0 $small
 expect 0 $small -n 3 -o "$dir/report.md"
 expect 0 --trials 2 --test 2 --test 4 --output "$dir/report2.md" --size 4k --reps 1
 expect 0 -t 1 -t 3 --size 1m --reps 1
+# --profile picks the Test 5-6 grids; it is printed in the banner.
+expect 0 --profile quick -t 1 --size 1K --reps 1
+grep -q '^  Profile:         quick$' "$dir/stdout" || { echo "FAIL banner lacks the profile line"; fail=1; }
+expect 0 --profile research -t 1 --size 1K --reps 1
+expect 0 --profile standard -t 1 --size 1K --reps 1 -o "$dir/profile.md"
+grep -q '^_Profile: standard._$' "$dir/profile.md" || { echo "FAIL report lacks the profile line"; fail=1; }
+expect 1 --profile fast
+expect 1 --profile
 # Test 3 skips when --size is not a multiple of 64 (equal calls to every
 # target).
 expect 0 -t 3 --size 1000 --reps 1 -o "$dir/skip3.md"
@@ -62,47 +70,32 @@ expect 0 -t 3 --seed 7 --size 4K --reps 1
 expect 0 -t 3 --seed 0x1f --size 4K --reps 1
 expect 0 -t 3 --seed 010 --size 4K --reps 1
 expect 0 -t 1 --size 4K --reps 1 -o "$dir/rev.md"
-grep -q '^_Benchmark revision 3._$' "$dir/rev.md" || { echo "FAIL rev.md lacks the revision line"; fail=1; }
-# Test 5 is opt-in; it skips (exit 0) when --size is not a multiple of 2048,
-# while other selected tests still run.
+grep -q '^_Benchmark revision 4._$' "$dir/rev.md" || { echo "FAIL rev.md lacks the revision line"; fail=1; }
+# Test 5 is opt-in; its grid comes from --profile, not --size.
 # Test 4 first: fake_perf.so fails the first and third counter reads, and its
 # four measurements absorb them, so every Test 5 row gets counts.
 # shellcheck disable=SC2086
-expect 0 -t 4 -t 5 $small -o "$dir/t5.md"
-grep -q '^| Period 2048 (k=11) |' "$dir/t5.md" || { echo "FAIL t5.md lacks Test 5's table"; fail=1; }
-expect 0 -t 5 --size 1000 --reps 1 -o "$dir/skip5.md"
-grep -q 'Skipped:' "$dir/skip5.md" || { echo "FAIL skip5.md lacks the skip reason"; fail=1; }
-# Below 64K elements Test 5 measures, but replaces its summary with a note.
-expect 0 -t 5 --size 2048 --reps 1 -o "$dir/short5.md"
-grep -q '^_n/a: --size below' "$dir/short5.md" || { echo "FAIL short5.md lacks the n/a note"; fail=1; }
-expect 0 -t 1 -t 5 --size 1000 --reps 1 -o "$dir/mixed.md"
-grep -q '^| Sorted |' "$dir/mixed.md" || { echo "FAIL mixed.md lacks Test 1's table"; fail=1; }
-grep -q 'Skipped:' "$dir/mixed.md" || { echo "FAIL mixed.md lacks Test 5's skip reason"; fail=1; }
+expect 0 -t 4 -t 5 --profile quick $small -o "$dir/t5.md"
+grep -q '^| N= 64 L= 32 E= 8 |' "$dir/t5.md" || { echo "FAIL t5.md lacks Test 5's table"; fail=1; }
+grep -q '^_Training: 8 complete periods per site' "$dir/t5.md" || { echo "FAIL t5.md lacks the training note"; fail=1; }
 # Test 2 skips when --size is not a multiple of 16 (whole periods of every
 # bias pattern); other selected tests still run.
 expect 0 -t 2 --size 1000 --reps 1 -o "$dir/skip2.md"
 grep -q 'Skipped:' "$dir/skip2.md" || { echo "FAIL skip2.md lacks the skip reason"; fail=1; }
 expect 0 -t 2 --size 16 --reps 1
-# Test 6 is opt-in; it skips when --size < 64 or --size × --reps < 65664.
-# At 64K × 6 only d = 4 gets the 65536 blocks per pass that a "Correlation
-# used" figure needs, so with the miss counter (CI's fake_perf.so step
-# checks this) the report has both a figure and n/a entries.
-expect 0 -t 4 -t 6 --size 64K --reps 6 -o "$dir/t6.md"
-grep -q '^| d= 4 correlated |' "$dir/t6.md" || { echo "FAIL t6.md lacks Test 6's table"; fail=1; }
-expect 0 -t 6 --size 1000 --reps 1 -o "$dir/skip6.md"
-grep -q 'Skipped:' "$dir/skip6.md" || { echo "FAIL skip6.md lacks the skip reason"; fail=1; }
-expect 0 -t 6 --size 32 --reps 100000 -o "$dir/skip6b.md"
-grep -q 'Skipped:' "$dir/skip6b.md" || { echo "FAIL skip6b.md lacks the skip reason"; fail=1; }
+# Test 6 is opt-in; its counts come from --profile, not --size.
+# shellcheck disable=SC2086
+expect 0 -t 4 -t 6 --profile quick $small -o "$dir/t6.md"
+grep -q '^| C= 16 |' "$dir/t6.md" || { echo "FAIL t6.md lacks Test 6's table"; fail=1; }
+grep -q '^_Construction: one inner loop branch' "$dir/t6.md" || { echo "FAIL t6.md lacks the construction note"; fail=1; }
 # --hard runs all six tests, also next to -t, and says so.
 # shellcheck disable=SC2086
 expect 0 --hard $small -o "$dir/hard.md"
 grep -q '(all, with --hard)' "$dir/stdout" || { echo "FAIL --hard banner lacks its tests line"; fail=1; }
 expect 0 --hard -t 2 --size 4K --reps 1 -o "$dir/hard2.md"
-# The largest legal run fits the trial log: 71 (variant, pair) streams
-# (Test 2's shuffled rows and Test 5's random row are in two pairs) × 99
-# trials = 7029 records.  Large
-# enough that Test 6, the biggest user, runs.
-expect 0 --hard -n 99 --size 64K --reps 2 --json "$dir/max.jsonl"
+# The largest trial count with every test: the trial log reserves each
+# test's streams × 99 trials before the test, so it must never fill up.
+expect 0 --hard -n 99 --profile quick --size 64K --reps 2 --json "$dir/max.jsonl"
 for f in hard.md hard2.md; do
     for t in 1 2 3 4 5 6; do
         grep -q "^### Test $t " "$dir/$f" || { echo "FAIL $f lacks Test $t"; fail=1; }
@@ -150,18 +143,53 @@ export_ok "$dir/skip2b.jsonl" --report "$dir/skip2b.md"
 # One element per array: the kernels' smallest input, against the reference.
 expect 0 -t 1 -t 4 --size 1 --reps 1 -o "$dir/one.md" --json "$dir/one.jsonl"
 export_ok "$dir/one.jsonl" --report "$dir/one.md"
-# Test 6's "Correlation used" line is rebuilt from the export too.  At
-# 64K × 6, d = 4 has a figure and the other distances n/a (with counters).
-expect 0 -t 4 -t 6 --size 64K --reps 6 -o "$dir/t6j.md" --json "$dir/t6.jsonl"
+# Test 5's matrices are rebuilt from the export; a changed cell must be
+# caught (no matrix without counters).
+# shellcheck disable=SC2086
+expect 0 -t 4 -t 5 --profile quick $small -o "$dir/t5j.md" --json "$dir/t5.jsonl"
+export_ok "$dir/t5.jsonl" --report "$dir/t5j.md"
+awk '/^\*\*Misses per data branch/ { m = 1 }
+     m && /^\| 1 \|/ && !done { $4 = "9.999"; done = 1 }
+     { print }' "$dir/t5j.md" > "$dir/t5bad.md"
+if cmp -s "$dir/t5j.md" "$dir/t5bad.md"; then
+    echo "skip corrupted-matrix case: no miss counter"
+elif python3 "$check_export" "$dir/t5.jsonl" --report "$dir/t5bad.md" > "$dir/check.out" 2>&1; then
+    echo "FAIL check_export.py accepted a corrupted Test 5 matrix"; fail=1
+elif grep -q '^FAIL Test 5 matrix misses blocks 256 E=8 N=1 L=8:' "$dir/check.out"; then
+    echo "ok   check_export.py rejects a corrupted Test 5 matrix"
+else
+    echo "FAIL check_export.py failed for another reason:"; cat "$dir/check.out"; fail=1
+fi
+# A missing Test 5 table and a repeated matrix row must be caught too.
+awk '/^\*\*Misses per data branch \(blocks 96/ { skip = 1 }
+     skip && /^$/ && ++blank == 2 { skip = 0; next }
+     !skip' "$dir/t5j.md" > "$dir/t5drop.md"
+awk '{ print } /^\| 256 \|/ && !done { print; done = 1 }' "$dir/t5j.md" > "$dir/t5dup.md"
+for c in drop:'^FAIL Test 5 matrix tables ' dup:'^FAIL Test 5 matrix .* repeated$'; do
+    f=${c%%:*} want=${c#*:}
+    if cmp -s "$dir/t5j.md" "$dir/t5$f.md"; then
+        echo "skip $f-matrix case: no miss counter"
+    elif python3 "$check_export" "$dir/t5.jsonl" --report "$dir/t5$f.md" > "$dir/check.out" 2>&1; then
+        echo "FAIL check_export.py accepted a Test 5 report with a $f matrix part"; fail=1
+    elif grep -q "$want" "$dir/check.out"; then
+        echo "ok   check_export.py rejects a Test 5 report with a $f matrix part"
+    else
+        echo "FAIL check_export.py failed for another reason:"; cat "$dir/check.out"; fail=1
+    fi
+done
+# Test 6's loop-exit curve is rebuilt from the export too.
+expect 0 -t 6 --profile quick -o "$dir/t6j.md" --json "$dir/t6.jsonl"
 export_ok "$dir/t6.jsonl" --report "$dir/t6j.md"
-# The checker must notice a changed figure (none without the miss counter).
-sed 's/^\(\*\*Correlation used:\*\* d=4 \)[0-9]*%/\1101%/' "$dir/t6j.md" > "$dir/t6bad.md"
+# The checker must notice a changed curve cell (none without the miss counter).
+awk '/^\*\*Loop-exit curve:\*\*/ { curve = 1 }
+     curve && /^\| C= 16 \|/ && $(NF - 1) != "–" { $(NF - 1) = "9.999" }
+     { print }' "$dir/t6j.md" > "$dir/t6bad.md"
 if cmp -s "$dir/t6j.md" "$dir/t6bad.md"; then
-    echo "skip corrupted-correlation case: no miss counter"
+    echo "skip corrupted-curve case: no miss counter"
 elif python3 "$check_export" "$dir/t6.jsonl" --report "$dir/t6bad.md" > "$dir/check.out" 2>&1; then
-    echo "FAIL check_export.py accepted a corrupted Correlation used line"; fail=1
-elif grep -q '^FAIL Test 6: report lacks' "$dir/check.out"; then
-    echo "ok   check_export.py rejects a corrupted Correlation used line"
+    echo "FAIL check_export.py accepted a corrupted loop-exit curve"; fail=1
+elif grep -q '^FAIL Test 6 loop curve C= 16: Misses/loop' "$dir/check.out"; then
+    echo "ok   check_export.py rejects a corrupted loop-exit curve"
 else
     echo "FAIL check_export.py failed for another reason:"; cat "$dir/check.out"; fail=1
 fi
@@ -171,12 +199,16 @@ expect 0 -t 1 -t 3 --size 4K --reps 1 --json "$dir/b.jsonl"
 export_ok "$dir/a.jsonl" --same-results "$dir/b.jsonl" --test 3
 expect 0 -t 3 --seed 7 --size 4K --reps 1 --json "$dir/c.jsonl"
 export_ok "$dir/a.jsonl" --different-results "$dir/c.jsonl" --test 3
-# The same for every other test: its input must not depend on Test 1 having
-# run before it, and must change with --seed.
-for t in 1 2 4 5 6; do
-    expect 0 -t "$t" --size 64K --reps 2 --json "$dir/t$t-a.jsonl"
-    expect 0 -t 1 -t "$t" --size 64K --reps 2 --json "$dir/t$t-b.jsonl"
-    expect 0 -t "$t" --seed 7 --size 64K --reps 2 --json "$dir/t$t-c.jsonl"
+# The same for every other test with a seeded input: it must not depend on
+# Test 1 having run before it, and must change with --seed.  Test 6 has no
+# input; its results must not depend on another test either.
+expect 0 -t 6 --profile quick --json "$dir/t6-a.jsonl"
+expect 0 -t 1 -t 6 --profile quick --size 64K --reps 2 --json "$dir/t6-b.jsonl"
+export_ok "$dir/t6-a.jsonl" --same-results "$dir/t6-b.jsonl" --test 6
+for t in 1 2 4 5; do
+    expect 0 -t "$t" --profile quick --size 64K --reps 2 --json "$dir/t$t-a.jsonl"
+    expect 0 -t 1 -t "$t" --profile quick --size 64K --reps 2 --json "$dir/t$t-b.jsonl"
+    expect 0 -t "$t" --profile quick --seed 7 --size 64K --reps 2 --json "$dir/t$t-c.jsonl"
     export_ok "$dir/t$t-a.jsonl" --same-results "$dir/t$t-b.jsonl" --test "$t"
     export_ok "$dir/t$t-a.jsonl" --different-results "$dir/t$t-c.jsonl" --test "$t"
 done

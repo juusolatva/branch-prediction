@@ -5,7 +5,7 @@
 # assembly kernels), and losing it silently invalidates results.  x86-64
 # and aarch64 only.
 #
-#   Test 1/4 sum_threshold, Test 2/5 count_decisions:
+#   Test 1/4 sum_threshold, Test 2 count_decisions:
 #       exactly one data branch, no branchless instruction (conditional
 #       move/select, flag arithmetic such as setcc/sbb/adc), no SIMD.
 #   Test 4 sum_branchless: no data branch (cmov/setcc allowed), no SIMD.
@@ -15,8 +15,14 @@
 #       ignored), so every target does the same work.  A retpoline or
 #       indirect-thunk build turns the call into a direct call to a thunk,
 #       which the indirect-call check rejects by design.
-#   Test 6 correlate_distance: at least three conditional branches inside
-#       its loops (A, filler and B; mode loop-branch3).
+#   Test 5 pattern_sites_N (N = 1, 4, 16, 64, 256, 512): N data branches,
+#       whose loads read offsets 0 ... N-1 of the block, each once, and a
+#       block pointer advanced by N (mode sites), so every site reads its
+#       own stream.  A build without pattern_sites_4 but with
+#       pattern_sites_1 is a C-kernel build (only N = 1); N > 1 is skipped.
+#   Test 6 loop_exit, loop_exit_body2: two nested loops whose inner loop
+#       has exactly one conditional branch (its back-edge, the branch every
+#       trip count uses) and no memory access or call (mode loop-exit).
 #   Every kernel except sum_branchless: no branchless instruction; every
 #       kernel: no SIMD.
 #   Every kernel: exactly one function body (no clone or duplicate).
@@ -82,12 +88,14 @@ body() {
 }
 
 # analyze <function regex>: prints one line per matching function body:
-# "name data_branches indirect_calls inner_loop_branches loop_branches".
-# loop_branches counts forward conditional branches inside a loop of any
-# kind (mode loop-branch3).  inner_loop_branches counts the branch, call
-# and return instructions of the hot loop: the innermost loop that reads
-# memory or makes an indirect call (so not, e.g., GCC's empty loop for
-# n == 0).
+# "name data_branches indirect_calls inner_loop_branches back_edges
+# innermost_cond innermost_hot".  inner_loop_branches counts the branch,
+# call and return instructions of the hot loop: the innermost loop that
+# reads memory or makes an indirect call (so not, e.g., GCC's empty loop
+# for n == 0), else of the innermost loop.  back_edges counts backward
+# conditional branches; innermost_cond the conditional branches of the
+# innermost loop and innermost_hot whether it reads memory or calls
+# (mode loop-exit).
 analyze() {
     printf '%s\n' "$disassembly" | awk -v re="^[0-9a-f]+ <($1)(\\\\.[^>]*)?>:\$" \
         -v cond="^$cond_branch" -v arch="$arch" '
@@ -198,9 +206,9 @@ analyze() {
             }
             return 0
         }
-        function flush(    i, l, best, k, lo, hi, data_branches, indirect_calls, inner, loop_branches) {
+        function flush(    i, l, best, k, lo, hi, data_branches, indirect_calls, inner, back, small, icond, ihot) {
             if (!n) return
-            data_branches = indirect_calls = inner = loop_branches = 0
+            data_branches = indirect_calls = inner = back = icond = ihot = 0
             nb = 0
             for (i = 1; i <= n; i++) {
                 if (insn[i] ~ indirect) indirect_calls++
@@ -215,19 +223,30 @@ analyze() {
                     if (dest[l] < from[l] && dest[l] <= from[k] && from[k] < from[l] && dest[k] <= from[l])
                         if (!best || from[l] - dest[l] < from[best] - dest[best]) best = l
                 if (!best) continue
-                loop_branches++
                 if (data_fed(bi[k], dest[best])) data_branches++
+            }
+            small = 0
+            for (l = 1; l <= nb; l++) {
+                if (dest[l] >= from[l]) continue
+                back++
+                if (!small || from[l] - dest[l] < from[small] - dest[small]) small = l
+            }
+            if (small) {
+                for (i = 1; i <= n; i++)
+                    if (addr[i] >= dest[small] && addr[i] <= from[small] && insn[i] ~ cond) icond++
+                ihot = hot(dest[small], from[small])
             }
             best = 0
             for (l = 1; l <= nb; l++)
                 if (dest[l] < from[l] && hot(dest[l], from[l]) &&
                     (!best || from[l] - dest[l] < from[best] - dest[best])) best = l
+            if (!best) best = small
             if (best) {
                 lo = dest[best]; hi = from[best]
                 for (i = 1; i <= n; i++)
                     if (addr[i] >= lo && addr[i] <= hi && insn[i] ~ anybranch) inner++
             }
-            printf "%s %d %d %d %d\n", name, data_branches, indirect_calls, inner, loop_branches
+            printf "%s %d %d %d %d %d %d\n", name, data_branches, indirect_calls, inner, back, icond, ihot
             n = 0
         }
         BEGIN {
@@ -285,9 +304,63 @@ leaf_shapes() {
         }'
 }
 
+# Prints the data-load offsets of one pattern kernel in order (comma list,
+# decimal), then the immediate added to their base register (the block
+# advance), or "none".
+site_info() {
+    body "$1" | awk -v arch="$arch" '
+        function num(s) { return s ~ /^0x/ ? strtonum_(substr(s, 3)) : s + 0 }
+        function strtonum_(h,    i, n) {
+            n = 0
+            for (i = 1; i <= length(h); i++) n = n * 16 + index("0123456789abcdef", substr(h, i, 1)) - 1
+            return n
+        }
+        {
+            line = $0; gsub(/[ \t]+/, " ", line); sub(/^ /, "", line)
+            while (line ~ /^(cs|ds|data16) /) sub(/^[a-z0-9]+ /, "", line)   # alignment prefixes
+            if (arch == "aarch64" && line ~ /^ldrb /) {
+                m = line; sub(/^[^[]*\[/, "", m); sub(/\].*$/, "", m)
+                split(m, part, /, */); base = part[1]
+                off = part[2] == "" ? 0 : num(substr(part[2], 2))
+                list = list (list == "" ? "" : ",") off
+            } else if (arch != "aarch64" && line ~ /^cmpb \$0x0,/) {
+                m = line; sub(/^cmpb \$0x0,/, "", m)
+                off = m; sub(/\(.*$/, "", off); off = off == "" ? 0 : num(off)
+                base = m; sub(/^[^(]*\(/, "", base); sub(/\).*$/, "", base)
+                list = list (list == "" ? "" : ",") off
+            } else {
+                adds[++na] = line
+            }
+        }
+        END {
+            adv = "none"
+            for (i = 1; i <= na; i++) {
+                if (arch == "aarch64" && adds[i] ~ ("^add " base ", " base ", #")) {
+                    v = adds[i]; sub(/^.*#/, "", v); adv = num(v)
+                }
+                if (arch != "aarch64" && adds[i] ~ ("^add \\$0x[0-9a-f]+," base "$")) {
+                    v = adds[i]; sub(/^add \$/, "", v); sub(/,.*$/, "", v); adv = num(v)
+                }
+            }
+            print (list == "" ? "none" : list), adv
+        }'
+}
+
+# 1 if this is a C-kernel build: pattern_sites_1 without pattern_sites_4.
+c_kernel_build() {
+    [ -n "$(body pattern_sites_1)" ] && [ -z "$(body pattern_sites_4)" ]
+}
+
+pattern_kernels="pattern_sites_1 pattern_sites_4 pattern_sites_16 pattern_sites_64 pattern_sites_256 pattern_sites_512"
+
 if [ "$counts" -eq 1 ]; then
     missing=0
-    for k in sum_threshold sum_branchless count_decisions dispatch_indexed correlate_distance; do
+    c_build=0
+    if c_kernel_build; then c_build=1; fi
+    for k in sum_threshold sum_branchless count_decisions dispatch_indexed $pattern_kernels loop_exit loop_exit_body2; do
+        if [ "$c_build" -eq 1 ] && [ "${k#pattern_sites_}" != "$k" ] && [ "$k" != pattern_sites_1 ]; then
+            continue
+        fi
         # The body with the exact name, else the first clone.
         line=$(analyze "$k" | awk -v k="$k" '$1 == k { print; found = 1; exit }
                                           !first { first = $0 }
@@ -304,7 +377,7 @@ fi
 fail=0
 
 # check <label> <function regex> <mode> [N]
-#   modes: data-branch N, no-data-branch, indirect-call N, loop-branch3
+#   modes: data-branch N, no-data-branch, indirect-call N, loop-exit, sites N
 check() {
     label=$1 re=$2 mode=$3 want=${4:-}
     insns=$(body "$re")
@@ -317,13 +390,13 @@ check() {
     # wanted one, else the first body's.  Each body is checked on its own.
     set -- $(analyze "$re" | awk -v mode="$mode" -v want="${want:-0}" '
         { base = $1; sub(/\..*/, "", base); if (++per[base] > bodies) bodies = per[base] }
-        NR == 1 { d = $2; c = $3; l = $5 }
-        mode == "data-branch"    && $2 != want { d = $2 }
+        NR == 1 { d = $2; c = $3; b = $5; ic = $6; ih = $7 }
+        (mode == "data-branch" || mode == "sites") && $2 != want { d = $2 }
         mode == "no-data-branch" && $2 != 0    { d = $2 }
         mode == "indirect-call"  && $3 != want { c = $3 }
-        mode == "loop-branch3"   && $5 < 3     { l = $5 }
-        END { print bodies + 0, d + 0, c + 0, l + 0 }')
-    bodies=$1 data=$2 indirect=$3 loops=$4
+        mode == "loop-exit" && ($5 != 2 || $6 != 1 || $7 != 0) { b = $5; ic = $6; ih = $7 }
+        END { print bodies + 0, d + 0, c + 0, b + 0, ic + 0, ih + 0 }')
+    bodies=$1 data=$2 indirect=$3 back=$4 icond=$5 ihot=$6
     if [ "$bodies" -ne 1 ]; then
         echo "FAIL $label: $bodies bodies (clone or duplicate)"; bad=1
     fi
@@ -338,6 +411,17 @@ check() {
             if [ "$data" -ne "$want" ]; then
                 echo "FAIL $label: expected $want data branch(es), found $data"; bad=1
             fi ;;
+        sites)
+            set -- $(site_info "$re")
+            expected=$(awk -v n="$want" 'BEGIN { for (i = 0; i < n; i++) printf "%s%d", i ? "," : "", i }')
+            sorted=$(printf '%s\n' "$1" | tr , '\n' | sort -n | paste -sd, -)
+            if [ "$data" -ne "$want" ]; then
+                echo "FAIL $label: expected $want data branch(es), found $data"; bad=1
+            elif [ "$sorted" != "$expected" ]; then
+                echo "FAIL $label: site offsets $1, expected 0..$((want - 1)) once each"; bad=1
+            elif [ "$2" != "$want" ]; then
+                echo "FAIL $label: block pointer advanced by $2, expected $want"; bad=1
+            fi ;;
         no-data-branch)
             if [ "$data" -ne 0 ]; then
                 echo "FAIL $label: data-dependent branch found ($data)"; bad=1
@@ -346,19 +430,32 @@ check() {
             if [ "$indirect" -ne "$want" ]; then
                 echo "FAIL $label: expected $want indirect call(s), found $indirect"; bad=1
             fi ;;
-        loop-branch3)
-            if [ "$loops" -lt 3 ]; then
-                echo "FAIL $label: fewer than three conditional branches inside the loops"; bad=1
+        loop-exit)
+            if [ "$back" -ne 2 ]; then
+                echo "FAIL $label: expected 2 nested loops, found $back backward branch(es)"; bad=1
+            elif [ "$icond" -ne 1 ]; then
+                echo "FAIL $label: expected 1 conditional branch in the inner loop, found $icond"; bad=1
+            elif [ "$ihot" -ne 0 ]; then
+                echo "FAIL $label: the inner loop reads memory or calls"; bad=1
             fi ;;
     esac
     if [ "$bad" -eq 0 ]; then echo "ok   $label"; else fail=1; fi
 }
 
 check "Test 1/4 sum_threshold"            'sum_threshold'             data-branch 1
-check "Test 2/5 count_decisions"          'count_decisions'           data-branch 1
+check "Test 2 count_decisions"            'count_decisions'           data-branch 1
 check "Test 4 sum_branchless"             'sum_branchless'            no-data-branch
 check "Test 3 dispatch_indexed"           'dispatch_indexed'          indirect-call 1
-check "Test 6 correlate_distance"         'correlate_distance'        loop-branch3
+if c_kernel_build; then
+    check "Test 5 pattern_sites_1"        'pattern_sites_1'           sites 1
+    echo "skip Test 5 pattern_sites_4-512: C-kernel build (only N = 1)"
+else
+    for k in $pattern_kernels; do
+        check "Test 5 $k" "$k" sites "${k#pattern_sites_}"
+    done
+fi
+check "Test 6 loop_exit"                  'loop_exit'                 loop-exit
+check "Test 6 loop_exit_body2"            'loop_exit_body2'           loop-exit
 
 set -- $(leaves)
 shapes=$(leaf_shapes)

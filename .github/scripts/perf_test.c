@@ -63,6 +63,7 @@ static void reset_log(int test)
     pair_count = 0;
     variant_count = 0;
     begin_test(test);
+    reserve_trials(256);
 }
 
 static void invalid_reporting(Result good)
@@ -209,7 +210,7 @@ static void per_row_work(void)
     puts("ok   per-row work in report tables");
 }
 
-/* Test 5's pattern generator and checker, size rule and seeded fill. */
+/* Test 5's de Bruijn generator and checker, and its RNG discipline. */
 static void pattern_learnability(void)
 {
     u8 p[DB_MAX_PERIOD];
@@ -225,62 +226,13 @@ static void pattern_learnability(void)
     for (unsigned i = 0; i < 32; i++) alt[i] = (u8)(i & 1u);
     assert(debruijn_valid(alt, 5) == 0);
 
-    assert(test5_size_ok(2048) && test5_size_ok(4194304));
-    assert(!test5_size_ok(1000) && !test5_size_ok(1024) && !test5_size_ok(3072));
-
-    static u8 x[65536], y[65536];
+    /* Generating a cell's random words leaves the shared RNG stream alone. */
     const u64 before = rng_state;
-    fill_random_bits(x, sizeof x, 0x1234ULL);
+    u8 w[64];
+    const T5Cell c = { 4, 64, 64, T5_RANDOM_WORDS };
+    t5_random_word(&c, 0, w);
     assert(rng_state == before);
-    fill_random_bits(y, sizeof y, 0x1234ULL);
-    assert(memcmp(x, y, sizeof x) == 0);
-    size_t ones = 0;
-    for (size_t i = 0; i < sizeof x; i++) ones += x[i];
-    assert(ones > sizeof x * 45 / 100 && ones < sizeof x * 55 / 100);
-    puts("ok   Test 5 patterns and size rule");
-}
-
-static Result with_misses(u64 misses)
-{
-    Result r = {0};
-    r.perf_status = PERF_OK;
-    r.open_mask = perf_open_mask;
-    r.counts[CTR_MISSES] = misses;
-    return r;
-}
-
-/* Test 6's kernel, block layout, size rule and correlation percentage. */
-static void correlation_distance(void)
-{
-    const u8 a[3] = {1, 0, 1}, b[3] = {1, 0, 1}, fill[4] = {1, 1, 1, 1};
-    assert(correlate_distance(a, b, fill, 3, 4, 2) == 64);
-    assert(correlate_distance(a, b, fill, 3, 0, 2) == 16);
-
-    static const struct { unsigned d; size_t blocks; unsigned passes; } want[] = {
-        {4, 4194304, 10}, {32, 4194304, 1}, {64, 4067203, 1}, {1024, 261632, 1},
-    };
-    for (size_t i = 0; i < sizeof want / sizeof want[0]; i++) {
-        size_t blocks;
-        unsigned passes;
-        d6_layout(64ULL << 22, (size_t)1 << 22, want[i].d, &blocks, &passes);
-        assert(blocks == want[i].blocks && passes == want[i].passes);
-    }
-
-    assert(test6_size_ok(64, 1026) && test6_size_ok(65536, 2));
-    assert(!test6_size_ok(64, 1025) && !test6_size_ok(63, 100000));
-    assert(!test6_size_ok(1000, 1) && !test6_size_ok(32, 100000));
-
-    /* Per valid pair: 250 of 500 random-B misses avoided is 50%. */
-    PairStats ps;
-    memset(&ps, 0, sizeof ps);
-    ps.valid = 2;
-    ps.delta[CTR_MISSES] = 500;
-    assert(correlation_used_pct(&ps, 1000) == 50.0);
-    ps.delta[CTR_MISSES] = -200;                         /* noise: clamped */
-    assert(correlation_used_pct(&ps, 1000) == 0.0);
-    ps.delta[CTR_MISSES] = 4000;
-    assert(correlation_used_pct(&ps, 1000) == 100.0);
-    puts("ok   Test 6 kernel, layout and correlation");
+    puts("ok   Test 5 de Bruijn patterns and random words");
 }
 
 /* Summary lists stay inside their buffer when an item does not fit. */
@@ -298,218 +250,6 @@ static void bounded_list(void)
     assert(strcmp(buf, "1234567, abcdef") == 0);
     for (size_t i = 16; i < sizeof buf; i++) assert(buf[i] == 'X');
     puts("ok   bounded summary lists");
-}
-
-static Result with_misses_cycles(u64 misses, u64 cycles)
-{
-    Result r = with_misses(misses);
-    r.counts[CTR_CYCLES] = cycles;
-    return r;
-}
-
-/* Renders the Test 6 summary for the logged pairs of pts into buf. */
-static void test6_summary_text(const D6Point *pts,
-                               char *buf, size_t bufsz)
-{
-    FILE *f = tmpfile();
-    assert(f);
-    print_test6_summary(f, pts);
-    rewind(f);
-    memset(buf, 0, bufsz);
-    size_t n = fread(buf, 1, bufsz - 1, f);
-    (void)n;
-    assert(fclose(f) == 0);
-}
-
-/* Logs each distance's two rows as one pair and points pts[] at it. */
-static void log_d6(const ReportRow *rows, D6Point pts[D6_DISTS])
-{
-    reset_log(6);
-    for (int i = 0; i < D6_DISTS; i++)
-        pts[i].pair = log_pair(2 * i, 2 * i + 1, &rows[2 * i].r, &rows[2 * i + 1].r);
-}
-
-static void set_points(D6Point pts[D6_DISTS], size_t blocks, unsigned passes)
-{
-    for (int i = 0; i < D6_DISTS; i++) {
-        pts[i].blocks = blocks;
-        pts[i].passes = passes;
-        pts[i].work.count = (u64)blocks * passes;
-        pts[i].work.unit = "block";
-    }
-}
-
-/* Test 6's summary: n/a below 64K blocks per pass, multi-pass figures, the
- * 90% boundary, no effective cost from a short d = 4 sample, and a failed
- * median row that must not hide its pair's valid trials. */
-static void test6_summary(void)
-{
-    ReportRow rows[2 * D6_DISTS];
-    D6Point pts[D6_DISTS];
-    char out[2048];
-    for (int i = 0; i < 2 * D6_DISTS; i++) {
-        rows[i].label = "x";
-        rows[i].r = with_misses_cycles(0, 1000000);
-        rows[i].work = NULL;
-    }
-    /* d = 4 has 65536 blocks over 2 passes (50%); the rest are too short. */
-    set_points(pts, 4096, 1);
-    pts[0].blocks = 65536; pts[0].passes = 2; pts[0].work.count = 131072;
-    rows[0].r = with_misses_cycles(32768, 1000000);
-    rows[1].r = with_misses_cycles(65536, 2000000);
-    log_d6(rows, pts);
-    test6_summary_text(pts, out, sizeof out);
-    assert(strstr(out, "**Correlation used:** d=4 50%, d=8 n/a, "));
-    assert(strstr(out, "d=1024 n/a\n"));
-    assert(strstr(out, "**Largest d with ≥ 90%:** none\n"));
-    assert(strstr(out, "_n/a: fewer than 65536 blocks per pass"));
-    assert(strstr(out, "**Effective extra cycles per additional miss:** 30.5 cycles\n"));
-
-    /* Nothing evaluated: n/a, not "none", and no cost from d = 4. */
-    pts[0] = pts[1];
-    test6_summary_text(pts, out, sizeof out);
-    assert(strstr(out, "**Largest d with ≥ 90%:** n/a\n"));
-    assert(!strstr(out, "Effective extra cycles"));
-
-    /* Every distance evaluated; exactly 90% counts, 89.9% does not. */
-    set_points(pts, 100000, 1);
-    for (int i = 0; i < D6_DISTS; i++) {
-        rows[2 * i].r = with_misses(i == D6_DISTS - 1 ? 5050 : 5000);
-        rows[2 * i + 1].r = with_misses(50000);
-    }
-    log_d6(rows, pts);
-    test6_summary_text(pts, out, sizeof out);
-    assert(strstr(out, "d=512 90%, d=1024 90%\n"));
-    assert(strstr(out, "**Largest d with ≥ 90%:** 512\n"));
-    assert(!strstr(out, "_n/a:"));
-
-    /* A median row whose own read failed must not hide its pair's valid
-     * trials, nor every other distance. */
-    rows[2].r.perf_status = PERF_READ_FAILED;
-    test6_summary_text(pts, out, sizeof out);
-    assert(strstr(out, "**Correlation used:** d=4 90%, d=8 90%"));
-    assert(!strstr(out, "_n/a:"));
-
-    /* No pair with valid miss counts: no summary at all. */
-    for (int i = 0; i < 2 * D6_DISTS; i++) rows[i].r.perf_status = PERF_READ_FAILED;
-    log_d6(rows, pts);
-    test6_summary_text(pts, out, sizeof out);
-    assert(out[0] == '\0');
-    puts("ok   Test 6 summary: n/a, passes, 90% boundary, cost gate");
-}
-
-/* Renders the Test 5 summary into buf. */
-static void test5_summary_text(const ReportRow *rows, const Work *w, size_t len,
-                               char *buf, size_t bufsz)
-{
-    FILE *f = tmpfile();
-    assert(f);
-    reset_log(5);
-    const int pairs[2] = {
-        log_pair(0, DB_ORDERS, &rows[0].r, &rows[DB_ORDERS].r),
-        log_pair(DB_ORDERS - 1, DB_ORDERS, &rows[DB_ORDERS - 1].r, &rows[DB_ORDERS].r),
-    };
-    print_test5_summary(f, rows, w, len, pairs);
-    rewind(f);
-    memset(buf, 0, bufsz);
-    size_t n = fread(buf, 1, bufsz - 1, f);
-    (void)n;
-    assert(fclose(f) == 0);
-}
-
-/* Test 5's summary: the low-miss list, "none", missing counts, and n/a
- * below 64K elements. */
-static void test5_summary(void)
-{
-    ReportRow rows[DB_ORDERS + 1];
-    const Work w = {1000, "elem"};
-    char out[2048];
-    for (int i = 0; i <= DB_ORDERS; i++) {
-        rows[i].label = "x";
-        rows[i].r = with_misses(i < 3 ? 40 : 400);
-        rows[i].r.time_ms = 1;
-        rows[i].work = NULL;
-    }
-    test5_summary_text(rows, &w, 65536, out, sizeof out);
-    assert(strstr(out, "**Random vs period 32:**"));
-    assert(strstr(out, "**Periods at ≤ 0.05 misses/elem:** 32, 64, 128\n"));
-    for (int i = 0; i < 3; i++) {
-        rows[i].r = with_misses(400);
-        rows[i].r.time_ms = 1;
-    }
-    test5_summary_text(rows, &w, 65536, out, sizeof out);
-    assert(strstr(out, "**Periods at ≤ 0.05 misses/elem:** none\n"));
-    rows[2].r.perf_status = PERF_READ_FAILED;
-    test5_summary_text(rows, &w, 65536, out, sizeof out);
-    assert(!strstr(out, "Periods at"));
-    test5_summary_text(rows, &w, 2048, out, sizeof out);
-    assert(strstr(out, "_n/a: --size below 65536"));
-    assert(!strstr(out, "Random vs") && !strstr(out, "Periods at"));
-    puts("ok   Test 5 summary: list, none, missing counts, n/a");
-}
-
-/* Tests 5 and 6 feed their kernels the data their labels describe:
- * whole de Bruijn periods and the seeded random row; B a copy of A in each
- * correlated row and independently seeded in each reference row. */
-static void measured_data(void)
-{
-    const int saved_leader = perf_leader;
-    const unsigned saved_reps = reps;
-    perf_leader = -1;   /* MEASURE without counters */
-    reps = 1;
-
-    static u8 buf[4096], rbuf[4096], expect[4096];
-    int pairs5[2];
-    reset_log(5);
-    const Result none = {0};
-    ReportRow rows5[DB_ORDERS + 1];
-    for (int i = 0; i <= DB_ORDERS; i++) {
-        rows5[i].label = "x";
-        rows5[i].r = none;
-        rows5[i].work = NULL;
-    }
-    assert(measure_patterns(buf, rbuf, sizeof buf, rows5, pairs5) == 1);
-    assert(pair_info[pairs5[0]].a == 0 && pair_info[pairs5[0]].b == DB_ORDERS);
-    assert(pair_info[pairs5[1]].a == DB_ORDERS - 1 && pair_info[pairs5[1]].b == DB_ORDERS);
-    for (int i = 0; i < DB_ORDERS; i++)
-        assert(rows5[i].r.result == sizeof buf / 2);   /* half ones per period */
-    fill_random_bits(expect, sizeof expect, test_seed(5, 0, 0));
-    assert(rows5[DB_ORDERS].r.result == count_ones(expect, sizeof expect));
-
-    static u8 a[1024], b[1024], b2[1024], ref_b[1024];
-    reset_log(6);
-    const u64 total = 1024ULL * 1026;
-    ReportRow rows6[2 * D6_DISTS];
-    D6Point pts[D6_DISTS];
-    for (int i = 0; i < 2 * D6_DISTS; i++) {
-        rows6[i].label = "x";
-        rows6[i].r = none;
-        rows6[i].work = NULL;
-    }
-    assert(test_seed(6, 0, 0) != test_seed(6, 0, 1));
-    fill_random_bits(a, sizeof a, test_seed(6, 0, 0));
-    measure_distances(a, b, b2, sizeof a, total, rows6, pts);
-    for (int i = 0; i < D6_DISTS; i++) {
-        const unsigned d = (unsigned)D6_MIN_DIST << i;
-        size_t blocks;
-        unsigned passes;
-        d6_layout(total, sizeof a, d, &blocks, &passes);
-        assert(pts[i].blocks == blocks && pts[i].passes == passes);
-        assert(pts[i].work.count == (u64)blocks * passes);
-        assert(rows6[2 * i].work == &pts[i].work && rows6[2 * i + 1].work == &pts[i].work);
-        assert(pair_info[pts[i].pair].a == 2 * i && pair_info[pts[i].pair].b == 2 * i + 1);
-        /* Per block: A adds 1 and B 3 when set, each filler 2. */
-        fill_random_bits(ref_b, blocks, test_seed(6, 0, 1));
-        const u64 ones_a = count_ones(a, blocks);
-        const u64 fillers = 2ULL * d * blocks;
-        assert(rows6[2 * i].r.result == passes * (fillers + 4 * ones_a));
-        assert(rows6[2 * i + 1].r.result ==
-               passes * (fillers + ones_a + 3 * count_ones(ref_b, blocks)));
-    }
-
-    perf_leader = saved_leader;
-    reps = saved_reps;
-    puts("ok   Test 5 and 6 rows measure the data their labels describe");
 }
 
 /* Each trial keeps its raw and scaled counts, scheduling times and the
@@ -880,6 +620,16 @@ static void log_input_too_many_true(void)
 {
     log_input(0, input_a, 4, 1, 5);
 }
+static void log_param_twice_same(void)
+{
+    log_param(0, "N", 4);
+    log_param(0, "N", 4);
+}
+static void log_param_conflict(void)
+{
+    log_param(0, "N", 4);
+    log_param(0, "N", 5);
+}
 static void log_variant_two_labels(void)
 {
     const Work w = { 4, "elem" };
@@ -897,6 +647,8 @@ static void variant_guards(void)
     assert(exit_status(log_input_too_many_true) == 1);
     assert(exit_status(log_input_no_cond_twice) == 0);
     assert(exit_status(log_variant_two_labels) == 1);
+    assert(exit_status(log_param_twice_same) == 0);
+    assert(exit_status(log_param_conflict) == 1);
 
     char buf[256] = "";
     FILE *f = tmpfile();
@@ -910,6 +662,195 @@ static void variant_guards(void)
     assert(fgets(buf, sizeof buf, f) && strstr(buf, "**ERROR:"));
     fclose(f);
     sanity_failed = 0;
+}
+
+/* The trial log holds what was reserved for it, far beyond the old fixed
+ * 8192 records. */
+static void trial_log_grows(void)
+{
+    const int saved = trials;
+    trials = 1;
+    reset_log(5);
+    reserve_trials(40000);
+    const Result r = {0};
+    for (int i = 0; i < 40000; i++) log_trial(0, -1, i, "x", &r);
+    assert(trial_log_len == 40000);
+    trials = saved;
+    reset_log(1);
+    puts("ok   trial log grows to the reserved size");
+}
+
+/* Both loop-exit kernels against their closed forms, including no loops,
+ * a zero count and a single iteration. */
+static void loop_inputs(void)
+{
+    static const unsigned c[] = { 0, 5, 1, 1, 160, 512 };
+    static const u64 loops[] = { 5, 0, 1, 7, 3, 2 };
+    for (int i = 0; i < 6; i++) {
+        const u64 n = c[i];
+        assert(loop_exit(c[i], loops[i]) == loops[i] * n);
+        assert(loop_exit_body2(c[i], loops[i]) == loops[i] * (n * (n + 1) / 2 + n));
+    }
+    puts("ok   loop-exit kernels match their closed forms");
+}
+
+/* Each pattern kernel on blocks of N sites: no blocks, no passes, one
+ * block and three blocks twice, against a direct count.  The byte after
+ * the last block is 1 and must never be counted. */
+#define PATTERN_CHECK(N)                                                    \
+    do {                                                                    \
+        static u8 d[3 * (N) + 1];                                           \
+        u64 ones = 0;                                                       \
+        for (size_t i = 0; i < 3 * (size_t)(N); i++) {                      \
+            d[i] = (u8)((i * 7 + i / (N)) % 3 == 0);                        \
+            ones += d[i];                                                   \
+        }                                                                   \
+        d[3 * (N)] = 1;                                                     \
+        u64 first = 0;                                                      \
+        for (size_t i = 0; i < (size_t)(N); i++) first += d[i];             \
+        assert(pattern_sites_##N(d, 0, 5) == 0);                            \
+        assert(pattern_sites_##N(d, 3, 0) == 0);                            \
+        assert(pattern_sites_##N(d, 1, 1) == first);                        \
+        assert(pattern_sites_##N(d, 3, 2) == 2 * ones);                     \
+    } while (0)
+
+static void pattern_kernels(void)
+{
+    PATTERN_CHECK(1);
+#if KERNEL_ASM
+    PATTERN_CHECK(4);
+    PATTERN_CHECK(16);
+    PATTERN_CHECK(64);
+    PATTERN_CHECK(256);
+    PATTERN_CHECK(512);
+#endif
+    assert(pattern_kernel_available(1));
+    assert(pattern_kernel_available(512) == KERNEL_ASM);
+    puts("ok   pattern kernels count every site of every block, nothing past the end");
+}
+
+/* Fills a Test 5 cell into fresh buffers and validates it. */
+static int t5_check(const T5Cell *c, u8 **data, T5Stats *st)
+{
+    *data = malloc(c->blocks * c->n);
+    u8 *streams = malloc((size_t)c->n * c->l);
+    assert(*data && streams);
+    t5_fill(c, *data, streams);
+    free(streams);
+    return t5_validate(c, *data, st);
+}
+
+static void t5_bad_blocks(void)
+{
+    const T5Cell c = { 4, 8, 12, T5_RANDOM_WORDS };   /* 12 blocks: not whole periods */
+    u8 data[48], streams[32];
+    t5_fill(&c, data, streams);
+}
+
+/* Test 5's inputs: every site's stream is periodic and checked from the
+ * data alone; controls have their exact counts; seeds decide the words. */
+static void t5_inputs(void)
+{
+    T5Stats st;
+    u8 *data;
+    const T5Cell words = { 4, 8, 256, T5_RANDOM_WORDS };
+    assert(t5_check(&words, &data, &st) == 1);
+    assert(st.ones == count_ones(data, 256 * 4));
+    data[17] ^= 1;                                   /* breaks site 1's period */
+    assert(t5_validate(&words, data, &st) == 0);
+    const u64 h1 = fnv1a64(data, 256 * 4);
+    free(data);
+    assert(t5_check(&words, &data, &st) == 1);
+    data[17] ^= 1;
+    assert(fnv1a64(data, 256 * 4) == h1);            /* same seed, same words */
+    data[17] ^= 1;
+    const u64 h_same = fnv1a64(data, 256 * 4);
+    free(data);
+    const u64 saved_seed = base_seed;
+    base_seed ^= 0x5555;
+    assert(t5_check(&words, &data, &st) == 1);
+    assert(fnv1a64(data, 256 * 4) != h_same);        /* another base seed, other words */
+    free(data);
+    base_seed = saved_seed;
+
+    const T5Cell crowded = { 512, 8, 256, T5_RANDOM_WORDS };
+    assert(t5_check(&crowded, &data, &st) == 1);
+    assert(st.distinct <= 256);                      /* only 256 8-bit words exist */
+    free(data);
+
+    const T5Cell db = { 1, 32, 2048, T5_DEBRUIJN };
+    assert(t5_check(&db, &data, &st) == 1);
+    assert(st.ones == 2048 / 2 && st.distinct == 1 && st.short_period == 0);
+    free(data);
+
+    const T5Cell ref = { 1, 65536, 65536, T5_BALANCED_REF };
+    assert(t5_check(&ref, &data, &st) == 1);
+    assert(st.ones == 32768);
+    free(data);
+
+    const T5Cell zero = { 1, 2, 64, T5_CONSTANT0 };
+    assert(t5_check(&zero, &data, &st) == 1);
+    assert(st.ones == 0 && st.short_period == 1);    /* all zeros: period 1 < 2 */
+    free(data);
+    const T5Cell alt = { 1, 2, 64, T5_ALTERNATING };
+    assert(t5_check(&alt, &data, &st) == 1);
+    assert(st.ones == 32 && st.short_period == 0);
+    free(data);
+
+    const T5Cell empty = { 4, 8, 0, T5_RANDOM_WORDS };   /* no period to rebuild */
+    u8 none[1] = {0};
+    assert(t5_validate(&empty, none, &st) == 0);
+    assert(exit_status(t5_bad_blocks) == 1);
+    puts("ok   Test 5 inputs: periodic sites, independent validator, controls, seeds");
+}
+
+/* Training runs exactly E periods per site: whole passes plus a prefix
+ * (8 × 16 = 128 executions per site over 96 blocks: one pass and 32
+ * blocks).  The exposure record counts training and the timed passes. */
+static void t5_training(void)
+{
+    const unsigned n = KERNEL_ASM ? 4 : 1;   /* the C build has N = 1 only */
+    static u8 ones[96 * 4];
+    memset(ones, 1, sizeof ones);
+    assert(t5_train(n, ones, 96, 16, 8) == 128 * n);
+    assert(t5_train(n, ones, 96, 16, 6) == 96 * n);      /* exactly one pass */
+    assert(t5_train(n, ones, 96, 16, 2) == 32 * n);      /* a prefix only */
+    memset(t5_site_execs, 0, sizeof t5_site_execs);
+    const T5Row r = { { n, 16, 96, T5_RANDOM_WORDS }, 8, 0, 3, T5_MEASURED, 0 };
+    t5_prepare(&r, ones);
+    assert(next_has_exposure && next_exposure == 128);
+    assert(t5_site_execs[t5_kernel_index(n)] == 128 + 96 * 3);
+    next_has_exposure = 0;
+    memset(t5_site_execs, 0, sizeof t5_site_execs);
+    puts("ok   Test 5 training runs exact periods and records exposure");
+}
+
+/* Cells without a kernel in this build, or over the budget, are skipped
+ * with their reason; every profile's rows fit and are measured as one
+ * stream each. */
+static void t5_skips(void)
+{
+    const T5Profile *p = &t5_profiles[PROFILE_STANDARD];
+    T5Row r = { { 4, 16, 96, T5_RANDOM_WORDS }, 64, 0, 0, T5_MEASURED, 0 };
+    r.passes = t5_passes(&r.cell, p->min_execs);
+    assert(t5_skip_reason(&r, p) == (KERNEL_ASM ? T5_MEASURED : T5_SKIP_BACKEND));
+    r.cell.n = 1;
+    r.exposure = 1u << 30;
+    assert(t5_skip_reason(&r, p) == T5_SKIP_BUDGET);
+    for (int prof = PROFILE_QUICK; prof <= PROFILE_RESEARCH; prof++) {
+        T5Row rows[T5_MAX_ROWS];
+        const int n = t5_rows(&t5_profiles[prof], rows);
+        const int measured = t5_number(rows, n);
+        int skipped = 0;
+        for (int i = 0; i < n; i++) {
+            skipped += rows[i].skip != T5_MEASURED;
+            assert(rows[i].cell.blocks % rows[i].cell.l == 0);
+            if (!KERNEL_ASM && rows[i].cell.n > 1) assert(rows[i].skip == T5_SKIP_BACKEND);
+        }
+        assert(measured + skipped == n);
+        if (KERNEL_ASM) assert(skipped == 0);
+    }
+    puts("ok   Test 5 skips: backend and budget reasons, profile grids fit");
 }
 
 int main(void)
@@ -940,11 +881,7 @@ int main(void)
     raw_event_reporting();
     per_row_work();
     pattern_learnability();
-    correlation_distance();
     bounded_list();
-    test6_summary();
-    test5_summary();
-    measured_data();
     seeds();
     counter_metadata();
     pair_schedule();
@@ -955,5 +892,11 @@ int main(void)
     bias_inputs();
     dispatch_inputs();
     variant_guards();
+    trial_log_grows();
+    loop_inputs();
+    pattern_kernels();
+    t5_inputs();
+    t5_training();
+    t5_skips();
     return 0;
 }

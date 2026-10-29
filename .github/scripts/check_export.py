@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks a branch_bench --json export (schema 1) against its own trials.
+"""Checks a branch_bench --json export (schema 2) against its own trials.
 
 Rebuilds every pair summary from the trial records, independently of the
 C code, and compares it with the pair records, and checks each trial's
@@ -7,9 +7,12 @@ scaled counts against its raw counts and scheduling times.  With --report,
 also checks that the Markdown report shows the same medians, ranges,
 counter columns, Miss %, misses per item, ratios, effective-cost lines
 (resolved and inconclusive), Tests 1 and 4's condition-count line and
-Test 6's "Correlation used" lines.
+Test 5's matrices and Test 6's loop-exit curve.  Every selected test must
+have a test record with its id, every Test 6 row its loop parameters and
+every Test 5 row its cell parameters, one footprint per N in a group, and
+exposure records that match a replay of its training.
 
-Input records: every row of Tests 1-4 and 6 must have one.  Both rows of
+Input records: every measured row of Tests 1-5 must have one.  Both rows of
 a pair must have equal work and, where recorded, equal item and
 condition-true counts; a pair that compares two kernels must see the same
 input hash, and a pair that compares two orders of one kernel different
@@ -22,7 +25,7 @@ buffers themselves.  The run must not have flagged a result mismatch
 Every check must have something to compare: an empty export or report
 fails.  Standard library only.  The schema, revision and the constants
 below must change together with branch_bench.c (JSON_SCHEMA,
-BENCH_REVISION, COST_MIN_MISSES_PER_PAIR, D6_MIN_SAMPLE, T2_ROWS).
+BENCH_REVISION, COST_MIN_MISSES_PER_PAIR, T2_ROWS).
 
 Usage: check_export.py EXPORT [--report REPORT.md] [--kernel-counts FILE]
                        [--same-results OTHER --test N]
@@ -36,12 +39,16 @@ import math
 import sys
 
 COST_MIN_MISSES_PER_PAIR = 1000.0
-D6_MIN_SAMPLE = 65536
 T2_ROWS = 17
-INPUT_TESTS = (1, 2, 3, 4, 6)   # tests whose rows record their input
+INPUT_TESTS = (1, 2, 3, 4, 5)   # tests whose measured rows record their input
+T5_MIN_MEASURE_PERIODS = 64
+T5_FAMILIES = ("random-words", "constant-0", "alternating", "de-bruijn", "balanced-ref")
 # Below this many items per pass, two orders of one multiset can coincide
 # (one element; a 1/16 bias over 16 elements), so they may hash alike.
 ORDER_MIN_ITEMS = 1024
+PROFILES = ("quick", "standard", "research")
+TEST_IDS = {1: "threshold-sum", 2: "bias-ordering", 3: "indirect-dispatch",
+            4: "branch-vs-branchless", 5: "pattern-matrix", 6: "loop-exits"}
 COST_LABEL = "**Effective extra cycles per additional miss:**"
 
 
@@ -83,23 +90,31 @@ def by_type(records, kind):
 def check_structure(records):
     meta = records[0]
     check(meta.get("type") == "meta", "first record is not meta")
-    check(meta.get("schema") == 1, f"schema {meta.get('schema')}, want 1")
-    check(meta.get("revision") == 3, f"revision {meta.get('revision')}, want 3")
+    check(meta.get("schema") == 2, f"schema {meta.get('schema')}, want 2")
+    check(meta.get("revision") == 4, f"revision {meta.get('revision')}, want 4")
+    check(meta.get("profile") in PROFILES, f"profile {meta.get('profile')!r}, want one of {PROFILES}")
     check(meta.get("results_ok") is True,
           "meta results_ok is not true: a kernel result differed from its reference")
     kernels = {k["id"] for k in by_type(records, "kernel")}
     variants = {(v["test"], v["variant"]): v for v in by_type(records, "variant")}
     for v in variants.values():
-        check(v["kernel"] in kernels, f"variant {v['test']}/{v['variant']}: no kernel {v['kernel']}")
+        skipped = (v.get("params") or {}).get("skipped")   # Test 5: never measured
+        check(v["kernel"] in kernels or (skipped and v["kernel"] is None),
+              f"variant {v['test']}/{v['variant']}: no kernel {v['kernel']}")
     trials = by_type(records, "trial")
     check(trials, "export has no trial records")
     for t in trials:
         check((t["test"], t["variant"]) in variants,
               f"trial seq {t['seq']}: no variant {t['test']}/{t['variant']}")
+    tests = {t["test"]: t for t in by_type(records, "test")}
+    for n in sorted({t["test"] for t in trials}):
+        check(n in tests, f"no test record for Test {n}")
+        check(tests[n].get("id") == TEST_IDS[n],
+              f"Test {n}: id {tests[n].get('id')!r}, want {TEST_IDS[n]!r}")
     used = {t["pair"] for t in trials if t["pair"] is not None}
     recorded = {p["pair"] for p in by_type(records, "pair")}
     check(used == recorded, f"trial pairs {sorted(used)} differ from pair records {sorted(recorded)}")
-    ok("structure: meta first, schema 1, revision 3, every trial has a variant and kernel, "
+    ok("structure: meta first, schema 2, revision 4, test records, every trial has a variant and kernel, "
        "every pair has a record")
     return variants
 
@@ -199,7 +214,7 @@ def check_pair_inputs(records, variants):
     do the same work on inputs of the same size and condition count; a
     kernel comparison sees one input, an order comparison two."""
     for (test, _), v in variants.items():
-        if test in INPUT_TESTS:
+        if test in INPUT_TESTS and not (v.get("params") or {}).get("skipped"):
             check(v["pass_items"] is not None and v["input_hash"] is not None,
                   f"Test {test} {v['label']!r}: no input record")
     pairs = by_type(records, "pair")
@@ -330,53 +345,203 @@ def cost_line(p):
     return text
 
 
-def correlation_lines(records, variants):
-    """The lines print_correlation_used() writes for Test 6, or None when no
-    pair has miss counts."""
-    entries = []
-    counted = short_na = evaluated = 0
-    best = 0
-    for p in sorted((p for p in by_type(records, "pair") if p["test"] == 6),
-                    key=lambda p: p["pair"]):
-        a = variants[(6, p["a"])]
-        d = int(a["label"].split("=")[1].split()[0])
-        has_misses = p["valid"] > 0 and p["delta"]["misses"] is not None
-        counted += has_misses
-        if not has_misses or a["pass_items"] < D6_MIN_SAMPLE:
-            short_na += has_misses
-            entries.append(f"d={d} n/a")
-            continue
-        avoided = p["delta"]["misses"] / p["valid"]
-        pct = min(100.0, max(0.0, 100.0 * avoided / (0.5 * a["work"])))
-        entries.append(f"d={d} {pct:.0f}%")
-        evaluated += 1
-        if pct >= 90.0:
-            best = d
-    if not counted:
-        return None
-    shown = (str(best) if best else "none") if evaluated else "n/a"
-    lines = [f"**Correlation used:** {', '.join(entries)}\n\n"
-             f"**Largest d with ≥ 90%:** {shown}\n\n"]
-    if short_na:
-        lines.append(f"_n/a: fewer than {D6_MIN_SAMPLE} blocks per pass, so a predictor "
-                     f"may learn the sequences._\n")
+LOOP_PARAMS = ("C", "loops", "iters", "body")
+LOOP_CURVE = "**Loop-exit curve:**"
+
+
+def check_loop_params(variants):
+    """Test 6: every row is one trip count C run `loops` times, and its work
+    is the completed loops."""
+    rows = [v for (t, _), v in variants.items() if t == 6]
+    for v in rows:
+        where = f"Test 6 {v['label']!r}"
+        prm = v.get("params") or {}
+        check(all(k in prm for k in LOOP_PARAMS), f"{where}: params {prm}, want {LOOP_PARAMS}")
+        check(prm["iters"] == prm["C"] * prm["loops"],
+              f"{where}: iters {prm['iters']} is not C × loops = {prm['C'] * prm['loops']}")
+        check(v["work"] == prm["loops"] and v["unit"] == "loop",
+              f"{where}: work {v['work']} {v['unit']}, want {prm['loops']} loop")
+    if rows:
+        ok(f"Test 6: {len(rows)} rows have consistent loop parameters")
+
+
+def curve_table(section):
+    """The loop-exit curve's table lines (header first), or []."""
+    if LOOP_CURVE not in section:
+        return []
+    lines = []
+    for line in section[section.index(LOOP_CURVE):].splitlines()[1:]:
+        if line.startswith("|"):
+            lines.append(line)
+        elif lines:
+            break
     return lines
 
 
-def check_correlation(records, variants, sections):
-    """Test 6's correlation lines, rebuilt from its pairs; returns how many
-    lines were compared."""
-    section = sections.get(6, "")
-    want = correlation_lines(records, variants)
-    if want is None:
-        check("**Correlation used:**" not in section,
-              "Test 6: report has a Correlation used line without miss counts")
-        return 0
-    for line in want:
-        check(line in section, f"Test 6: report lacks {line.strip()!r}")
-    if len(want) == 1:
-        check("_n/a: fewer than" not in section, "Test 6: report has an n/a note no pair needs")
-    return len(want)
+def check_loop_curve(records, variants, sections):
+    """Test 6's curve: one row per variant, its cycles per inner iteration
+    and misses per completed loop from the median trial; returns how many
+    rows were compared."""
+    lines = curve_table(sections.get(6, ""))
+    check(lines, "Test 6: report lacks the loop-exit curve")
+    curve = "\n".join(lines)
+    trials = by_type(records, "trial")
+    rows = 0
+    for (test, variant), v in variants.items():
+        if test != 6:
+            continue
+        where = f"Test 6 loop curve {v['label']}"
+        prm = v["params"]
+        mine = [t for t in trials if t["test"] == 6 and t["variant"] == variant]
+        med = representative(mine)[0]
+        header, row = table_row(curve, v["label"])
+        check(row is not None, f"{where}: no curve row")
+        col = dict(zip(header, row))
+        cycles, misses = med["counts"]["cycles"], med["counts"]["misses"]
+        want = {
+            "C": str(prm["C"]), "Iterations": str(prm["iters"]), "Loops": str(prm["loops"]),
+            "Cycles/iter": "–" if cycles is None else f"{cycles / prm['iters']:.3f}",
+            "Misses/loop": "–" if misses is None else f"{misses / prm['loops']:.3f}",
+        }
+        for name, cell in want.items():
+            check(col.get(name) == cell, f"{where}: {name} {col.get(name)}, median trial gives {cell}")
+        rows += 1
+    check(len(lines) - 2 == rows, f"Test 6: curve has {len(lines) - 2} rows for {rows} variants")
+    return rows
+
+
+T5_PARAMS = ("N", "L", "blocks", "passes", "exposure", "family", "group", "data_bytes",
+             "skipped", "reason")
+
+
+def t5_variants(variants):
+    return {k: v for (t, k), v in variants.items() if t == 5}
+
+
+def check_t5_params(variants):
+    """Test 5: each measured row runs N sites over whole periods of L, long
+    enough, with the ones it recorded; each N keeps one data footprint
+    across the periods of its group and exposure."""
+    rows = t5_variants(variants)
+    footprint = {}
+    for v in rows.values():
+        where = f"Test 5 {v['label']!r}"
+        prm = v.get("params") or {}
+        check(all(k in prm for k in T5_PARAMS), f"{where}: params {prm}, want {T5_PARAMS}")
+        n, l, blocks, passes = prm["N"], prm["L"], prm["blocks"], prm["passes"]
+        check(prm["data_bytes"] == n * blocks, f"{where}: data_bytes {prm['data_bytes']}, N × blocks {n * blocks}")
+        footprint.setdefault((prm["group"], n, prm["exposure"]), set()).add(prm["data_bytes"])
+        if prm["skipped"]:
+            check(prm["reason"] in (1, 2), f"{where}: skipped with reason {prm['reason']}")
+            continue
+        check(v["work"] == n * blocks * passes and v["unit"] == "branch",
+              f"{where}: work {v['work']} {v['unit']}, want N × blocks × passes = {n * blocks * passes} branch")
+        check(blocks % l == 0, f"{where}: {blocks} blocks are not whole periods of {l}")
+        check(v["pass_items"] == n * blocks and v["cond_true"] == prm["ones"],
+              f"{where}: input {v['pass_items']} items, {v['cond_true']} ones; params say "
+              f"{n * blocks}, {prm['ones']}")
+        check(passes * blocks // l >= T5_MIN_MEASURE_PERIODS,
+              f"{where}: {passes * blocks // l} measured periods, want ≥ {T5_MIN_MEASURE_PERIODS}")
+        if T5_FAMILIES[prm["family"]] in ("de-bruijn", "balanced-ref"):
+            check(prm["ones"] * 2 == n * blocks, f"{where}: {prm['ones']} ones, not half")
+    for key, sizes in footprint.items():
+        check(len(sizes) == 1, f"Test 5 group {key[0]} N={key[1]} E={key[2]}: footprints {sorted(sizes)}")
+    if rows:
+        ok(f"Test 5: {len(rows)} rows have consistent cell parameters and footprints")
+
+
+def check_exposure(records, variants):
+    """Replays Test 5's training and timed calls in run order: each trial's
+    exposure_before is its kernel's per-site executions before the timed
+    call (training of exactly E periods included)."""
+    rows = t5_variants(variants)
+    done = {}
+    n = 0
+    for t in sorted((t for t in by_type(records, "trial") if t["test"] == 5), key=lambda t: t["seq"]):
+        prm = rows[t["variant"]]["params"]
+        before = done.get(prm["N"], 0) + prm["exposure"] * prm["L"]
+        check(t["exposure_before"] == before,
+              f"Test 5 trial seq {t['seq']}: exposure_before {t['exposure_before']}, replay gives {before}")
+        done[prm["N"]] = before + prm["blocks"] * prm["passes"]
+        n += 1
+    for t in by_type(records, "trial"):
+        if t["test"] != 5:
+            check(t.get("exposure_before") is None, f"trial seq {t['seq']}: exposure outside Test 5")
+    if n:
+        ok(f"Test 5: {n} trials' exposure matches the replayed training")
+
+
+def t5_matrices(section):
+    """{(what, blocks, E): [table lines]} from a Test 5 report section."""
+    tables = {}
+    key = None
+    for line in section.splitlines():
+        if line.startswith("**") and " per data branch (blocks " in line:
+            what = line[2:].split()[0]
+            inner = line[line.index("(") + 1:line.index(")")]
+            blocks = int(inner.split(",")[0].split()[1])
+            e = int(inner.split("E=")[1])
+            key = (what, blocks, e)
+            tables[key] = []
+        elif key and line.startswith("|"):
+            tables[key].append(line)
+        elif key and tables[key] and not line.strip():
+            key = None
+    return tables
+
+
+def t5_expected_cells(records, variants):
+    """{(what, blocks, E): {(N, L): cell}} as branch_bench.c prints Test 5's
+    matrices: one table per group, exposure and counter, printed only when
+    some cell of it holds a number."""
+    trials = by_type(records, "trial")
+    tables = {}
+    for k, v in t5_variants(variants).items():
+        prm = v["params"]
+        if T5_FAMILIES[prm["family"]] != "random-words":
+            continue
+        med = None
+        if not prm["skipped"]:
+            med = representative([t for t in trials if t["test"] == 5 and t["variant"] == k])[0]
+        for what, counter, fmt in (("Misses", "misses", "{:.3f}"), ("Cycles", "cycles", "{:.2f}")):
+            if prm["skipped"]:
+                cell = "skip"
+            else:
+                count = med["counts"][counter]
+                cell = "–" if count is None else fmt.format(count / v["work"])
+            tables.setdefault((what, prm["blocks"], prm["exposure"]), {})[(prm["N"], prm["L"])] = cell
+    return {key: cells_ for key, cells_ in tables.items()
+            if any(c not in ("skip", "–") for c in cells_.values())}
+
+
+def check_t5_matrix(records, variants, sections):
+    """Test 5's matrices are exactly the expected ones: every expected
+    table present once, every cell of its group present once with its
+    row's median misses (3 decimals) or cycles (2 decimals) per data-branch
+    execution, "skip" or "–", and nothing else.  Returns how many cells."""
+    want = t5_expected_cells(records, variants)
+    got = t5_matrices(sections.get(5, ""))
+    check(set(got) == set(want),
+          f"Test 5 matrix tables {sorted(got)} differ from the expected {sorted(want)}")
+    n_cells = 0
+    for key, lines in got.items():
+        what, blocks, e = key
+        header = cells(lines[0])
+        cols = [int(h[2:]) for h in header[1:]]
+        seen = {}
+        for line in lines[2:]:
+            row = cells(line)
+            for l, cell in zip(cols, row[1:]):
+                nl = (int(row[0]), l)
+                where = f"Test 5 matrix {what.lower()} blocks {blocks} E={e} N={nl[0]} L={l}"
+                check(nl not in seen, f"{where}: repeated")
+                check(nl in want[key], f"{where}: no such row in the export")
+                check(cell == want[key][nl], f"{where}: {cell}, median trial gives {want[key][nl]}")
+                seen[nl] = cell
+                n_cells += 1
+        missing = sorted(set(want[key]) - set(seen))
+        check(not missing, f"Test 5 {what} table blocks {blocks} E={e}: missing cells {missing}")
+    return n_cells
 
 
 def check_threshold_note(variants, sections, test):
@@ -435,7 +600,9 @@ def check_report(records, variants, path):
         if any(t["test"] == test for t in trials):
             lines += check_threshold_note(variants, sections, test)
     if any(t["test"] == 6 for t in trials):
-        lines += check_correlation(records, variants, sections)
+        lines += check_loop_curve(records, variants, sections)
+    if any(t["test"] == 5 for t in trials):
+        lines += check_t5_matrix(records, variants, sections)
     check(rows, "report check compared no table rows")
     ok(f"report matches the export: {rows} table rows, {lines} summary lines")
 
@@ -494,6 +661,9 @@ def main():
         check_pairs(records)
         check_pair_inputs(records, variants)
         check_bias(variants)
+        check_loop_params(variants)
+        check_t5_params(variants)
+        check_exposure(records, variants)
         if args.report:
             check_report(records, variants, args.report)
         if args.kernel_counts:
