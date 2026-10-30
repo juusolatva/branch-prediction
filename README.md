@@ -14,13 +14,15 @@ A simple benchmark for testing out gains from branch prediction or conversely lo
 3. **Indirect Dispatch** calls functions through a pointer table from one call site, for 1, 2, 4, … 64 targets, each in a repeating cycle (`i % T`) and in the same calls shuffled.
 4. **Branch vs Branchless** computes Test 1's sum with Test 1's conditional-jump kernel and with an arithmetic mask, on a sorted and a shuffled copy of one random array, and compares branchless with branch for each order directly.
 5. **Pattern Learnability Matrix** (opt-in) runs N = 1, 4, 16, 64, 256 or 512 conditional branches per block, each repeating its own random L-bit word, after a fixed number of training periods, and shows misses and cycles per data branch as N × L tables. Constant, alternating, de Bruijn and balanced-random patterns are controls.
-6. **Loop Exits** (opt-in) runs one counted inner loop for trip counts C = 1 to 512, always on the same branch, and shows cycles per inner iteration and misses per completed loop.
+6. **Loop Exits** (opt-in) runs one counted inner loop for profile-selected trip counts C (up to 512 in `research`), always on the same branch, and shows cycles per inner iteration and misses per completed loop.
 
 A run without `-t` runs Tests 1–4. It takes longer than before revision 3 (Test 2 measures 17 rows instead of 2): about 30 s instead of 10 s at the defaults on an i5-8350U laptop. Tests 5 and 6 run only when selected with `-t` or `--hard` (all six tests); their grids come from `--profile` (see [Profiles](#profiles)). Results are comparable only within one benchmark revision; RESULTS.md holds revision 1 (see [Seeds and revisions](#seeds-and-revisions)).
 
 ## Notes
 
-You **MUST** run this with ./run.sh, use a [prebuilt binary](#prebuilt-binaries), or build it with exactly `gcc -std=c99 -O2 -fno-tree-vectorize -fno-if-conversion -o branch_bench branch_bench.c`, adding `-Wa,-mbranches-within-32B-boundaries,-malign-branch=jcc+fused+jmp+call+ret+indirect` on x86-64 as `./run.sh` does. Without *-fno-tree-vectorize* and *-fno-if-conversion* the compiler optimizes the mispredictions away, and other optimization levels give results that cannot be compared with [RESULTS.md](RESULTS.md). The x86-64 assembler flags keep every jump in the kernels off 32-byte boundaries, which Intel's JCC-erratum fix slows on Skylake-derived CPUs. `./run.sh` builds and then runs the benchmark with any options you give it (e.g. `./run.sh -n 5 -o report.md`); after that, `./branch_bench` runs it directly. Build with GCC. On x86-64 and AArch64 the branch kernels of Tests 1, 2 and 4–6 are written in assembly, so they keep their branches with any compiler, Clang included. Other architectures use C versions of all kernels, whose branches depend on the compiler (Clang has no equivalent of *-fno-if-conversion*), and Test 5 then measures only its N = 1 cells; the banner and report say which kernels ran (`Kernels:`). See [AGENTS.md](AGENTS.md).
+Use `./run.sh`, a [prebuilt binary](#prebuilt-binaries), or build with `gcc -std=c99 -O2 -fno-tree-vectorize -fno-if-conversion -o branch_bench branch_bench.c`, adding `-Wa,-mbranches-within-32B-boundaries,-malign-branch=jcc+fused+jmp+call+ret+indirect` on x86-64 as `./run.sh` does. Keep these flags and the optimization level consistent when comparing runs within a benchmark revision. The x86-64 assembler flags keep jumps, calls and returns in the kernels off 32-byte boundaries, which Intel's JCC-erratum fix slows on Skylake-derived CPUs. `./run.sh` builds and then runs the benchmark with any options you give it (e.g. `./run.sh -n 5 -o report.md`); after that, `./branch_bench` runs it directly.
+
+GCC is the reference compiler. The optimization flags prevent SIMD rewriting and conditional-move conversion in the C kernels; on x86-64 and AArch64 the branch kernels of Tests 1, 2 and 4–6 are assembly and retain their branches independently of those flags. Clang builds with `clang -std=c99 -O2 -fno-vectorize -fno-slp-vectorize -o branch_bench branch_bench.c` and retains the assembly kernels' branches, but has no equivalent of *-fno-if-conversion*. Other architectures, or builds with `-DBRANCH_BENCH_C_KERNELS`, use C kernels whose branches depend on the compiler, and Test 5 then measures only its N = 1 cells. The banner and report say which backend ran (`Kernels:`). See [AGENTS.md](AGENTS.md).
 
 The benchmark builds on Linux with GCC; on Windows, use WSL2. Other POSIX systems build with GCC too but show times only. On macOS `gcc` is Clang, so install GCC (e.g. from Homebrew) and build with the command above using its versioned `gcc-<N>` (`./run.sh` calls plain `gcc`), without the `-Wa,...` flags: they need the GNU assembler (binutils 2.34 or later), which macOS does not use.
 
@@ -56,9 +58,9 @@ This writes the report file in addition to the normal
 console output. An existing file is overwritten, and a new one is
 readable only by you. The program exits with status 1 on errors,
 including an invalid option or a kernel result that differs from the
-reference computed without the kernel (Tests 1–4 check every row); such
-a run also ends its console output and report with an ERROR line, so its
-numbers are not mistaken for valid ones.
+reference computed without the kernel (Tests 1–6 check every reported row's
+representative result). A mismatch also ends the console output and report
+with an ERROR line, so its numbers are not mistaken for valid ones.
 
 The report heading shows the CPU's maximum (turbo/boost) clock where
 Linux reports it. Where it does not (WSL2, most VMs), the heading is the
@@ -66,7 +68,8 @@ model name as is, which on Intel CPUs may end in the base clock
 (e.g. `@ 2.90GHz`). The CPU rarely holds its maximum clock under sustained load,
 so the report also ends with the **effective user-cycle rate during
 measurements**: user-mode cycles divided by wall time over all measured
-trials. It is close to the clock the results were actually produced at,
+trials with valid cycle counts, excluding training. It is close to the
+clock the results were actually produced at,
 and often explains why timings differ between runs on the same machine.
 Time spent in the kernel or preempted lowers it, so it is not the core's
 instantaneous clock.
@@ -88,7 +91,7 @@ emptied until both have opened:
 | `meta` (first line) | run | `schema` 2, `revision`, `profile`, `results_ok` (false when a kernel result differed from its reference), CPU, microcode, arch, kernel, compiler, `kernel_backend` (`asm-x86_64`, `asm-aarch64` or `c`, for the data-branch kernels; each `kernel` record has its own `backend`), build flags, commit, `alignment_policy`, `seed` and `test_seeds`, size/reps/trials, `training_runs` (the untimed runs before each trial of Tests 1–4 and 6; Test 5 trains by exposure instead), `schedule` (`AB/BA`), `affinity`, `hypervisor`, `smt_siblings`, `governor`, `max_ghz`, `effective_user_cycle_ghz`, and per counter its event type, config and `semantics` (`retired`, `speculative`, `cycles`, `unknown`) |
 | `test` | selected test | `test` number, `id` (`threshold-sum`, `bias-ordering`, `indirect-dispatch`, `branch-vs-branchless`, `pattern-matrix`, `loop-exits`), `revision` and `title`; the id says which test a number means, since Test 6 meant Correlation Distance up to revision 3 |
 | `kernel` | kernel | `id`, `revision`, `backend` (`asm-…` or `c`), `entry` (always `null`), unit, declared `data_branches`, `indirect_calls`, `inner_loop_branches`, `taken_when` (`"false"`: the asm data branch jumps, skipping the update, when its condition is false; `null` for C kernels), tests |
-| `variant` | report row | `test`, `variant` (row index), `label`, `kernel`, `work` and `unit` per trial; its input, recorded before measuring: `pass_items` (items per pass), `cond_true` (items per pass whose source condition holds) and `input_hash` (FNV-1a of the input buffer), each `null` where the test does not record it; `params`, the test's own parameters (Test 5: `N`, `L`, `blocks`, `passes`, `exposure`, `family`, `group`, `data_bytes`, `skipped`, `reason`, `ones`, `distinct`, `short_period`; Test 6: `C`, `loops`, `iters`, `body`), else `null` |
+| `variant` | report row or skipped Test 5 cell | `test`, `variant` (row index), `label`, `kernel`, `work` and `unit` per trial; its input, recorded before measuring: `pass_items` (items per pass), `cond_true` (items per pass whose source condition holds) and `input_hash` (FNV-1a of the input buffer), each `null` where the test does not record it; `params`, the test's own parameters (Test 5: `N`, `L`, `blocks`, `passes`, `exposure`, `family`, `group`, `data_bytes`, `skipped`, `reason`, and, for measured cells, `ones`, `distinct`, `short_period`; Test 6: `C`, `loops`, `iters`, `body`), else `null` |
 | `trial` | measured trial | `test`, `variant`, `pair`, run-wide `seq`, `trial`, `train_runs` (`null` in Test 5, which trains by exposure), `exposure_before` (Test 5: the kernel's executions per site before this trial's timed call, training included; else `null`), `time_ms`, `result` (the kernel's checksum), `perf_status`, `enabled_ns`/`running_ns`, `counts` (scaled) and `raw_counts` |
 | `pair` | compared pair | `a`/`b` variants, `pairs`, `valid`, summed times, `slowdown`, signed `delta` per counter, `effective_cost` and `cost_status` (`resolved`, `inconclusive`, `unavailable`), and `cost_shown` (the cost line was printed) |
 
@@ -102,26 +105,37 @@ them. Seeds and counts are 64-bit integers, which exceed the 2⁵³ that
 JavaScript numbers (and `jq`) hold exactly; read them with a parser that
 keeps integers, such as Python's `json`.
 
+Test 5's `family` is numeric: 0 = random word, 1 = constant 0,
+2 = alternating, 3 = de Bruijn, 4 = balanced reference. Its skip `reason`
+is 0 for measured cells, 1 for exceeding the point budget, or 2 for
+an unavailable kernel backend. Skipped cells have no trials or input,
+`kernel: null` and `work: 0`; their variants follow the measured rows.
+
 ## Repeated measurements
 
-By default each variant is measured once. For steadier numbers use
+The default trial count is 1. For steadier numbers use
 `-n`/`--trials`:
 
 ```sh
 ./branch_bench -n 5 -o report.md
 ```
 
-Each variant is then measured 5 times. The trial with the median time is
-reported, together with the fastest–slowest range, so you can see how
-noisy the run was.
+Each variant is then measured 5 times per comparison (or 5 times on its
+own for an unpaired row). A row that participates in two comparisons—the
+shuffled rows of Test 2 and the branch rows of Test 4—pools both sets of
+trials. The trial with the median time (the lower middle for an even
+count) is reported, together with the fastest–slowest range at `-n > 1`,
+so you can see how noisy the run was.
 
 Every measured trial, also with the default `-n 1`, follows one untimed
 training run of the same variant (Test 5 instead trains a fixed number of
 complete periods of every branch; see [Profiles](#profiles)), so the predictor has seen that
 variant's pattern just before it is timed. This does not reset predictor
-state left by other variants; it only makes the exposure the same for
-every trial. A run takes about twice as long per trial as the measured
-time alone. The two variants of a comparison (e.g. sorted and shuffled)
+state left by other variants; it gives each trial the same immediate
+training for that variant. Test 5 records cumulative exposure separately.
+For Tests 1–4 and 6, training roughly doubles the kernel execution time;
+Test 5's training cost depends on its cell and profile.
+The two variants of a comparison (e.g. sorted and shuffled)
 are measured in alternating order, AB, BA, AB, ..., so slow drift such as
 clock changes affects both alike, and each **Slowdown** is the summed
 time of one variant's trials over the other's.
@@ -137,16 +151,21 @@ time of one variant's trials over the other's.
 ./branch_bench -t 5 --profile quick # a small Test 5 grid
 ```
 
+Selected tests run in numeric order. `--hard` runs all six even when
+combined with `-t`.
+
 Test 2 needs a `--size` that is a multiple of 16 (whole periods of
 every bias pattern) and Test 3 a multiple of 64 (equal calls to every
 target). At any other size such a test prints a skip note and the other
 selected tests still run.
 
 `--size` sets the elements per array of Tests 1, 2 and 4 (and the calls
-per trial for Test 3); `K`/`M` suffixes are allowed. `--reps` sets how
-many passes each trial makes over the array. Neither changes Tests 5
-and 6, whose sizes come from `--profile`. Results are only comparable with
-[RESULTS.md](RESULTS.md) at the defaults (`--size 4M --reps 64`).
+per trial for Test 3); case-insensitive `K`/`M` suffixes mean powers of
+1024. `--reps` sets the passes per trial for Tests 1, 2 and 4; Test 3
+always makes `--size` calls. Neither option changes Tests 5
+and 6, whose sizes come from `--profile`. The defaults (`--size 4M --reps 64`)
+match the sizes in [RESULTS.md](RESULTS.md), but those historical
+revision 1 results are not directly comparable with revision 4.
 `--cpu <N>` pins the whole run to CPU N before the counters open, which
 keeps the scheduler from moving it between cores (e.g. P- and E-cores).
 If the CPU cannot be used, a warning says so, the banner and report say
@@ -164,11 +183,14 @@ the export (`params`), and the banner and report name the profile.
 |---|---|---|---|
 | `quick` | {1, 4, 16, 64} × {8, 32} over 256 blocks; {256, 512} × {16} over 96 | 8 periods | 1, 2, 4, 16, 64, 256 (2¹⁸ inner iterations per row) |
 | `standard` | {1, 4, 16, 64} × {8, 16, 32, 64, 128, 256} over 256 blocks; {256, 512} × {16, 32, 48} over 96 | 512 periods | 1–4, 8, 16, 32, 34, 35, 36, 40, 44, 48, 64, 74, 75, 92, 94, 96, 256 (2²⁴ per row) |
-| `research` | {1, 4, 16, 64} × {8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256} over 768 blocks; {256, 512} × {16, 32, 48} over 96; {1} × {512 … 65536} over 65536 | 8, 64 and 512 periods, each a separate table | every C from 1 to 160, then 192, 256, 384, 512, plus a second loop body at the standard counts (2²⁴ per row) |
+| `research` | {1, 4, 16, 64} × {8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256} over 768 blocks; {256, 512} × {16, 32, 48} over 96; {1} × {512, 1024, 4096, 16384, 65536} over 65536 | 8, 64 and 512 periods, each a separate table | every C from 1 to 160, then 192, 256, 384, 512, plus a second loop body at the standard counts (2²⁴ per row) |
 
 The standard values were fixed from pilot runs (see [Profile choices](#profile-choices)). Test 5's controls (constant 0,
 alternating, de Bruijn periods 32–2048 (only 32 and 2048 in `quick`), and a balanced random reference
 of 65536 outcomes) run at N = 1 over 65536 blocks in every profile.
+Controls use the profile's final exposure (8 periods in `quick`, 512 in
+`standard` and `research`) and share one pass count: 64 passes, or 2²²
+data-branch executions per trial, in every profile.
 
 In Test 5, the blocks per pass are a multiple of every L in a group, so
 a given N has the same data footprint (N × blocks bytes) at every period,
@@ -176,8 +198,13 @@ and every branch trains for exactly the profile's number of complete
 periods before each trial. Each measured row runs at least 64 complete
 periods per branch and 2²² data-branch executions (2¹⁶ in `quick`).
 A cell whose training and measurement would exceed the profile's
-execution budget is skipped with a note, never shrunk; builds without the
+execution budget (2²⁴ data-branch executions in `quick`, 2²⁷ in
+`standard`, 2²⁸ in `research`, per trial including its training) is
+skipped with a note, never shrunk; builds without the
 assembly kernels skip every N > 1 cell.
+
+Test 6 uses `loops = budget / C` with integer division, so a row's actual
+inner iterations (`C × loops`) can be slightly below the table's budget.
 
 ### Profile choices
 
@@ -222,11 +249,12 @@ expected values for other CPUs.
 
 ## Seeds and revisions
 
-Every test builds its input from its own seed, derived from a base seed,
+Tests 1–5 build their inputs from their own seeds, derived from a base seed,
 the test number and the input stream. Selecting or reordering tests
 therefore never changes another test's input, and the same command gives
 the same data on every run. `--seed <N>` (decimal, or hex after `0x`; `010` is ten) changes the
-base seed; the banner and report show it when it is given.
+base seed; the banner and report show it when it is given. Test 6 has no
+random input and is unaffected by `--seed`.
 
 The banner and report also show the **benchmark revision**. It goes up
 whenever a change alters what is measured (inputs, warm-up, pairing,
@@ -253,7 +281,8 @@ Test 10. `--size` and `--reps` no longer affect Tests 5 and 6.
 ## Adding results
 
 The current entries in [RESULTS.md](RESULTS.md) are default-size runs
-with `-n 6` on an otherwise idle machine. Write the report to a separate
+with `-n 6` on an otherwise idle machine (except the older runs under
+`# OLD RESULTS`). Write the report to a separate
 file (never `-o RESULTS.md`) and paste its `## <CPU>` section under
 `# NEW RESULTS`, or under `# VPS RESULTS` for a virtual server. The report
 records the compiler (and, when built by `./run.sh`, the flags and commit),
@@ -262,19 +291,24 @@ runs from an earlier version (single trial, no cycle counter, older
 Test 3 labels). Suffixes such as `(WSL2)` in headings, and clocks where
 Linux reports none, were added by hand.
 
+Keep revision 4 runs in a clearly labelled subsection, separate from the
+historical revision 1 data. For all six tests use
+`./run.sh --hard -n 6 -o hard.md` and give that run its own subsection;
+its final effective user-cycle rate covers all six tests.
+
 ## Interpreting the results
 
-**Miss %** is misses ÷ branches, shown only when both counters count the same population. On x86 both are retired branches. On ARM, Linux counts generic branches as retired but generic misses speculatively, so the column shows "–" there unless both counters fell back to their raw (speculative) ARM events; misses per element are shown either way.
+**Miss %** is misses ÷ branches, shown only when both counters have matching, known semantics. On x86 both are retired branches. On ARM, the program treats generic branches as retired and generic misses as speculative, so that combination shows "–". The raw branch fallback 0x12 is speculative and matches either generic misses or raw misses (0x10), so Miss % is shown with either. Misses per work unit are shown whenever the miss counter is valid.
 
 A branch misprediction costs a pipeline flush: the work fetched down the
 wrong path is thrown away and the front end restarts at the correct
 target. The minimum penalty is roughly the pipeline depth, typically
 ~15–20 cycles on modern out-of-order x86 cores.
 
-When the cycle and miss counters are available, each test prints the
+When the cycle and miss counters are available, Tests 1–5 can print the
 **Effective extra cycles per additional miss**: the extra cycles divided
 by the extra mispredictions between its predictable and unpredictable
-variant (for Test 4, its branch kernel on shuffled vs sorted data), summed over the paired
+variant, summed over the paired
 trials whose counters both read correctly. Differences keep their sign,
 so a pair where the unpredictable variant happened to be faster pulls
 the figure down instead of being dropped. When the unpredictable variant
@@ -282,6 +316,12 @@ adds fewer than 1000 misses per valid pair, the figure would be noise, so
 the line says "inconclusive" and shows the raw differences instead; with
 some pairs invalid it says how many were used. The figure depends on the
 workload around the branch, so it is not the pipeline's recovery latency.
+The selected comparisons are shuffled vs sorted in Test 1, 1/2 shuffled
+vs periodic in Test 2, 64-target shuffled vs cyclic in Test 3, branch
+shuffled vs sorted in Test 4, and balanced reference vs de Bruijn 32 in
+Test 5. Test 6 has no pairs or effective-cost line. Branchless vs branch
+in Test 4 compares different instructions, so its difference is not a
+pure misprediction penalty.
 Being measured in cycles, it is
 far less affected by the clock speed the CPU happened to run at than the
 times are, though not entirely: part of a miss's cost can be waiting on
@@ -297,15 +337,18 @@ many misses. When the two variants miss almost equally often, as in
 revision 1's Test 3 on cores that could not learn its 32-target cycle,
 the small difference in work between the variants dominates and the
 figure is inflated (~54 cycles for that Test 3 on the Raspberry Pi 4).
-In revision 3 both rows of a Test 3 pair run the same code, so only the
+Since revision 3 both rows of a Test 3 pair run the same code, so only the
 order differs; the figure comes from its 64-target pair.
 
 **Miss %** is misses divided by *all* branches in the timed loop,
 including the loop's own back-edge branch, which is almost always
 predicted correctly. Test 1's shuffled branch is mispredicted ~50% of the
 time, but with two branches per element that shows up as ~25%. The
-**misses per element** figure (per call for Test 3) shows the
-mispredicted branch's own rate directly: 0.500 for Test 1 shuffled.
+**misses per element** figure (per call for Test 3, per data branch for
+Test 5, per completed loop for Test 6) uses the test's work as the
+denominator. It still includes misses from loop branches and other
+branches in the measurement window; Test 1 shuffled is typically near
+0.500 misses per element.
 
 On ARM the branch counter may count speculatively executed branches,
 including ones on the wrong path after a misprediction, so the
@@ -343,8 +386,8 @@ Ryzen 5 9600X under WSL2).
   mitigations. On the Intel machines a missed indirect call costs about
   the same as a missed conditional branch (~23–26 cycles).
 - **Test 4** removes the data-dependent branch but not the loop branch,
-  which is why its branch count halves. Revision 3 reports branchless vs
-  branch for the sorted and the shuffled copy directly (below 1× means
+  which is why its branch count roughly halves. Since revision 3 it reports
+  branchless vs branch for the sorted and the shuffled copy directly (below 1× means
   branchless is faster). Its time barely changes between sorted and
   shuffled data, but it is not automatically faster: in RESULTS.md
   (revision 1, sorted vs separately generated random data) the branching
@@ -366,9 +409,9 @@ Ryzen 5 9600X under WSL2).
   the pattern length L. Each of the N branches of a block reads its own
   byte of the block, and each repeats its own random L-bit word, so all
   N patterns must be learned at once. Read the matrices against the
-  controls: the constant and alternating rows are the floor, and the
+  controls: the constant and alternating rows give a baseline, and the
   balanced reference (65536 random outcomes, about 0.5 misses per branch)
-  the ceiling. Where misses rise with N or L is a description of this
+  an unpredictable reference. Where misses rise with N or L describes this
   kernel after this much training on this machine; it is not a
   predictor's table capacity, entry count or history length. Several
   things the matrix does not separate: the block loop's own branch (one
@@ -376,9 +419,9 @@ Ryzen 5 9600X under WSL2).
   larger N also means more code and a larger data footprint (N × blocks
   bytes), and cache effects are not measured; and training is fixed, so a
   row that is still learning looks worse than a steady one. The research
-  profile repeats every cell after 8, 64 and 512 training periods to show
-  that. Random words are not filtered: with N = 512 and L = 8 many
-  branches share a word (`distinct` in the export), and a word can have a
+  profile repeats every random-word matrix cell after 8, 64 and 512
+  training periods to show that. Random words are not filtered: branches
+  can share a word (`distinct` in the export), and a word can have a
   shorter period than L (`short_period`). The de Bruijn controls contain
   every k-bit word once per period of 2^k, so a short history identifies
   the position; how well they are learned is again a property of this
