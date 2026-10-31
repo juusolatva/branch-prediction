@@ -123,8 +123,14 @@ def check_trials(records):
     """Valid trials: scaled counts follow raw counts and scheduling times;
     other trials have no counts at all."""
     n = 0
+    results = {}
     for t in by_type(records, "trial"):
         where = f"trial seq {t['seq']}"
+        key = (t["test"], t["variant"])
+        result = int(t["result"])
+        check(key not in results or results[key] == result,
+              f"{where}: inconsistent result for variant {key}")
+        results[key] = result
         if t["perf_status"] != "ok":
             check(all(v is None for v in t["counts"].values()) and
                   all(v is None for v in t["raw_counts"].values()),

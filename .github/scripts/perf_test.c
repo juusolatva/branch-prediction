@@ -853,6 +853,29 @@ static void t5_skips(void)
     puts("ok   Test 5 skips: backend and budget reasons, profile grids fit");
 }
 
+/* A wrong fastest observation must invalidate a run even when the median
+ * and a second comparison's observations are correct. */
+static void every_checksum(void)
+{
+    begin_test(1);
+    reserve_trials(2);
+    Result r = {0};
+    for (int k = 0; k < 3; k++) {
+        r.result = k == 0 ? 43 : 42;
+        r.time_ms = k;
+        log_trial(0, 0, k, "fixture", &r);
+    }
+    r.result = 42;
+    for (int k = 0; k < 3; k++) log_trial(0, 1, k, "fixture", &r);
+    assert(representative(1, 0).result == 42);
+    sanity_failed = 0;
+    check_results(0, "nonmedian regression", 42);
+    assert(sanity_failed);
+    sanity_failed = 0;
+    trial_log_len = 0;
+    puts("ok   nonmedian checksum across pooled comparisons invalidates the run");
+}
+
 int main(void)
 {
     perf_leader = 42;
@@ -898,5 +921,6 @@ int main(void)
     t5_inputs();
     t5_training();
     t5_skips();
+    every_checksum();
     return 0;
 }

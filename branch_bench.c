@@ -1307,6 +1307,18 @@ static void check_result(const char *what, u64 got, u64 want)
     sanity_failed = 1;
 }
 
+/* Check every logged observation, including nonmedian trials and every
+ * comparison contributing to a pooled row.  This runs outside timing and
+ * before the row or its pair summaries are published. */
+static void check_results(int variant, const char *what, u64 want)
+{
+    for (int i = 0; i < trial_log_len; i++) {
+        const TrialRecord *t = &trial_log[i];
+        if (t->test == current_test && t->variant == variant)
+            check_result(what, t->r.result, want);
+    }
+}
+
 /* Tests 1 and 4: one random byte array, as a sorted and a shuffled copy, so
  * both orders hold the same multiset.  Uses the current rng_state, so each
  * test keeps its own seed. */
@@ -1458,8 +1470,8 @@ static void run_test1(FILE *report)
                  rr, 1, sum_threshold(shuffled, len, reps), pair);
 
     free(sorted); free(shuffled);
-    check_result("Test 1 sorted", rs.result, want);
-    check_result("Test 1 shuffled", rr.result, want);
+    check_results(0, "Test 1 sorted", want);
+    check_results(1, "Test 1 shuffled", want);
 
     const Work work = { (u64)len * reps, "elem" };
     const ReportRow rows[] = {
@@ -1789,7 +1801,7 @@ static void measure_bias(int b, u8 *const bufs[3], size_t len,
                  rows[v + 2].r, v + 2, count_decisions(shuffled, len, reps), *pair_c);
     const u64 want = (u64)want_ones * reps;
     for (int k = 0; k < 3; k++)
-        check_result(rows[v + k].label, rows[v + k].r.result, want);
+        check_results(v + k, rows[v + k].label, want);
 }
 
 /* A constant-0 or constant-1 control row, measured alone. */
@@ -1800,7 +1812,7 @@ static void measure_constant(u8 *buf, size_t len, int one, ReportRow rows[T2_ROW
     memset(buf, one, len);
     log_input(v, buf, len, 1, ones);
     MEASURE(rows[v].r, v, count_decisions(buf, len, reps));
-    check_result(rows[v].label, rows[v].r.result, ones * reps);
+    check_results(v, rows[v].label, ones * reps);
 }
 
 static void run_test2(FILE *report)
@@ -1982,8 +1994,8 @@ static void measure_targets(int i, u8 *cyclic, u8 *shuffled, size_t len,
     log_input(2 * i + 1, shuffled, len, 0, 0);
     MEASURE_PAIR(rows[2 * i].r, 2 * i, dispatch_indexed(cyclic, len),
                  rows[2 * i + 1].r, 2 * i + 1, dispatch_indexed(shuffled, len), *pair);
-    check_result(rows[2 * i].label, rows[2 * i].r.result, dispatch_reference(cyclic, len));
-    check_result(rows[2 * i + 1].label, rows[2 * i + 1].r.result,
+    check_results(2 * i, rows[2 * i].label, dispatch_reference(cyclic, len));
+    check_results(2 * i + 1, rows[2 * i + 1].label,
                  dispatch_reference(shuffled, len));
 }
 
@@ -2103,7 +2115,7 @@ static void run_test4(FILE *report)
     /* Every row is checked against the reference, so no anti-DCE sink is
      * needed. */
     for (int v = 0; v < 4; v++)
-        check_result(rows[v].label, rows[v].r.result, want);
+        check_results(v, rows[v].label, want);
 
     const Work work = { (u64)len * reps, "elem" };
     emit_rows(report, "Test 4 — Branch vs Branchless",
@@ -2639,7 +2651,7 @@ static int measure_t5_row(const T5Row *r, ReportRow *row)
         break;
     }
     row->r = representative(current_test, v);
-    check_result("Test 5 pattern", row->r.result, st.ones * passes);
+    check_results(v, "Test 5 pattern", st.ones * passes);
     free(data);
     return 1;
 }
@@ -2670,8 +2682,8 @@ static int measure_t5_pair(const T5Row *ra, const T5Row *rb, ReportRow *a, Repor
     }
     a->r = representative(current_test, ra->variant);
     b->r = representative(current_test, rb->variant);
-    check_result("Test 5 pattern", a->r.result, sa.ones * passes);
-    check_result("Test 5 pattern", b->r.result, sb.ones * passes);
+    check_results(ra->variant, "Test 5 pattern", sa.ones * passes);
+    check_results(rb->variant, "Test 5 pattern", sb.ones * passes);
     *pair = p;
     free(da);
     free(db);
@@ -3126,7 +3138,7 @@ static void measure_loop(int v, const T6Row *t, ReportRow *row, Work *work)
         MEASURE(row->r, v, loop_exit(c, loops));
     else
         MEASURE(row->r, v, loop_exit_body2(c, loops));
-    check_result("Test 6 loop", row->r.result, t6_reference(t));
+    check_results(v, "Test 6 loop", t6_reference(t));
 }
 
 /* A curve cell: value / per with three decimals, or "–" without the counter. */
