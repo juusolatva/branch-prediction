@@ -2,6 +2,12 @@
 
 This file provides guidance and technical context for AI agents working on code in this repository.
 
+## Repository Context and Agent Tools
+
+This is `branch-bench-private`, a new repository created from `branch-bench` (previously named `branch_bench`) for continued private development. The public [branch-bench repository](https://github.com/juusolatva/branch-bench) remains at version **1.0.0**. Changes, pull requests and releases for ongoing development belong to this private repository. Release versions and `BENCH_REVISION` identify different things; preserve the benchmark revision rules below.
+
+Serena was removed because its token usage outweighed its benefits. Do not depend on Serena tools or `.serena/memories/`, or recreate their setup as part of routine work. Keep project guidance here; `CLAUDE.md` includes this file.
+
 ## Project Overview
 
 `branch_bench` is a single-file C microbenchmark ([`branch_bench.c`](branch_bench.c)) designed to measure the real CPU performance penalties associated with branch mispredictions across modern processor pipelines.
@@ -86,7 +92,7 @@ The SonarQube Cloud quality gate requires at least 80% coverage on new code, plu
 
 SonarQube's C taint analysis reports `csecurity:S5145` (logging injection, CWE-117) on the `printf`/`fprintf` calls in `report_table()` and `print_row()` that print `Result` fields. These are false positives: those calls print only numbers (`%.1f`, `PRIu64`) and string literals, which cannot inject text. The reported taint source is unreliable (it has pointed at the volatile store in `anti_dce_sink()` and at `Result r_sb = {0};`), and code workarounds did not help (`noinline` on the test functions, copying fields into locals, a write-only sink), so do not change code to silence them. Mark them False Positive in SonarQube Cloud, on the pull request and on `main`; an issue can come back as new when its line is edited. The taint analysis runs only in SonarQube Cloud (the local `sonar` CLI's deep analysis returns 403 Forbidden for this project), so each attempt costs a CI run. If the issues keep reappearing, ignore the rule for `branch_bench.c` via `sonar.issue.ignore.multicriteria` in `sonar-project.properties`, with a comment explaining why.
 
-The SonarQube Cloud project `juusolatva_branch_bench` is public, so its API needs no token: open issues `curl -s "https://sonarcloud.io/api/issues/search?componentKeys=juusolatva_branch_bench&resolved=false&ps=100"`, quality gate `https://sonarcloud.io/api/qualitygates/project_status?projectKey=juusolatva_branch_bench`, per-line coverage `https://sonarcloud.io/api/sources/lines?key=juusolatva_branch_bench:branch_bench.c&from=1&to=5000` (`lineHits`, `isNew`). Add `&pullRequest=<N>` for a pull request.
+The SonarQube Cloud project configured in `sonar-project.properties` is `juusolatva_branch-bench-private`. Use that key for this repository's API queries: open issues `https://sonarcloud.io/api/issues/search?componentKeys=juusolatva_branch-bench-private&resolved=false&ps=100`, quality gate `https://sonarcloud.io/api/qualitygates/project_status?projectKey=juusolatva_branch-bench-private`, per-line coverage `https://sonarcloud.io/api/sources/lines?key=juusolatva_branch-bench-private:branch_bench.c&from=1&to=5000` (`lineHits`, `isNew`). Add `&pullRequest=<N>` for a pull request. Use credentials with access as required; the old public project's anonymous API access does not establish access to this project.
 
 To reproduce CI's coverage locally (from a scratch copy of the repo, because `.gcda`/`.gcno` files land next to the binaries):
 ```sh
@@ -173,7 +179,7 @@ To wire up a new test, bump `NUM_TESTS`, extend `HARD_TESTS` to include it, and 
 ## Git and Contribution Guidelines
 - Committing changes is allowed; prefer opening pull requests on a branch over pushing directly to `main`.
 - Keep the codebase self-contained within [`branch_bench.c`](branch_bench.c).
-- Keep this file and README.md in sync with behaviour changes. The Serena memories in `.serena/memories/` only point here and hold Serena-specific tool notes; don't copy project rules into them.
+- Keep this file and README.md in sync with behaviour changes. Maintain agent instructions here without Serena memories.
 - RESULTS.md's `# OLD RESULTS` sections are historical (old Test 3 labels and table layout). The i5-3380M hardware is gone, and its section is the only Ivy Bridge data for the Test 3 comparison with Haswell. Don't regenerate or reformat them. Suffixes such as `(WSL2)` in headings are added by hand.
 - Maintain C99 compatibility (C99 language plus POSIX/Linux APIs, built with GCC) without unnecessary external dependencies. GNU extensions already in use, such as `__attribute__((noinline))`, are accepted.
 

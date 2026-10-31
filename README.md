@@ -1,9 +1,15 @@
-# branch bench version 2
+# branch-bench-private
 
 [![CI](https://github.com/juusolatva/branch-bench-private/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/juusolatva/branch-bench-private/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 A more advanced benchmark for testing out gains from branch prediction or conversely losses from mispredictions.
+
+## Repository history and development
+
+This repository, `branch-bench-private`, was created from `branch-bench` (previously named `branch_bench`) so development can continue in private. The public [branch-bench repository](https://github.com/juusolatva/branch-bench) remains at version **1.0.0**. The code and documentation here describe ongoing private development beyond that public version; benchmark revision numbers identify measurement protocols separately from release versions.
+
+Serena has been removed from this repository because its token usage outweighed its benefits. Agent guidance is maintained in [AGENTS.md](AGENTS.md), which [CLAUDE.md](CLAUDE.md) also includes; development does not require Serena or its memories.
 
 ## The tests
 
@@ -32,7 +38,9 @@ in the report and are excluded from the effective cost per miss and the cycle ra
 
 ## Prebuilt binaries
 
-Each [release](https://github.com/juusolatva/branch-bench/releases) has static Linux binaries for x86-64 and arm64 (aarch64), built with the newest GCC release and the flags above. Being static, they run on any Linux of that architecture, including musl systems such as OpenWrt. The banner shows the compiler, flags and release tag. Download the one for your machine (`uname -m`) and its `.sha256` file, then:
+The release workflow builds static Linux binaries for x86-64 and arm64 (aarch64), using the newest GCC release and the flags above. When published, they are available from this repository's [private releases](https://github.com/juusolatva/branch-bench-private/releases), which require repository access. The public repository's 1.0.0 release represents the older public version. Build from this checkout with `./run.sh` to run the current development code.
+
+Being static, the binaries run on any Linux of that architecture, including musl systems such as OpenWrt. The banner shows the compiler, flags and release tag. Download the one for your machine (`uname -m`) and its `.sha256` file, then:
 
 ```sh
 bin=$(ls branch_bench-*-linux-"$(uname -m)")
@@ -41,7 +49,7 @@ chmod +x "$bin"
 ./"$bin" -n 6 -o report.md
 ```
 
-`gh attestation verify <file> --repo juusolatva/branch-bench` checks that a binary was built by this repository's release workflow.
+`gh attestation verify <file> --repo juusolatva/branch-bench-private` checks that a binary was built by this repository's release workflow. Authenticate with an account that has access to this private repository.
 
 ## Saving results
 
