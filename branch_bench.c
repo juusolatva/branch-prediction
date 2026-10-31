@@ -3526,6 +3526,10 @@ static void write_meta(FILE *f)
     fputs(",\"kernel_backend\":", f);
     json_string(f, KERNEL_BACKEND);
     fprintf(f, ",\"results_ok\":%s", sanity_failed ? "false" : "true");
+    fputs(",\"binary_sha256\":", f);
+    json_string_or_null(f, getenv("BRANCH_BENCH_BINARY_SHA256"));
+    fputs(",\"code_manifest_sha256\":", f);
+    json_string_or_null(f, getenv("BRANCH_BENCH_MANIFEST_SHA256"));
     fputs(",\"build_flags\":", f);
     json_string_or_null(f, BUILD_FLAGS);
     fputs(",\"commit\":", f);

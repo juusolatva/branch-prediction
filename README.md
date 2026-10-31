@@ -253,6 +253,25 @@ expected values for other CPUs.
   Pi the branch counter uses the speculative raw event 0x12 (the generic
   event fails) while misses and cycles use generic events.
 
+For final-binary footprint and placement evidence on Linux ELF64 builds,
+capture a companion manifest while running the benchmark:
+
+```sh
+BRANCH_BENCH_MANIFEST=run.code.json ./run.sh --hard --profile quick --json run.jsonl -o run.md
+python3 .github/scripts/check_export.py run.jsonl --report run.md --code-manifest run.code.json --binary ./branch_bench
+```
+
+This optional path requires Python 3 and binutils (`nm`, `objdump`). It records
+symbol extents and file offsets, link addresses and offsets modulo 32/64,
+and hashes of the binary, symbol bytes and disassembly for every kernel
+and all 64 leaf targets. The export binds the binary and manifest by SHA-256.
+Keep all four artifacts together. For an existing build, use
+`python3 .github/scripts/code_manifest.py ./branch_bench --output run.code.json -- --json run.jsonl`.
+`NM` and `OBJDUMP` select cross tools when creating a manifest without running
+it (omit `--`). Link addresses exclude the runtime load bias under PIE/ASLR;
+this records one static layout, not replicated placements or a code-generation
+validation certificate. Stripped binaries and unsupported formats fail explicitly.
+
 Test 5 exports `site_stats` in site order: each entry records the number of
 ones in its first L bits (bias = ones/L) and its actual fundamental period.
 New exports declare `site_stats_version: 1`; other tests and skipped cells

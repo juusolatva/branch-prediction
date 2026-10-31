@@ -844,6 +844,27 @@ def check_kernel_counts(records, path):
     ok(f"{n} kernel descriptors match the binary")
 
 
+def check_code_manifest(records, path, binary):
+    # Imported only for this optional ELF check, keeping ordinary exports
+    # usable on POSIX hosts without binutils.
+    sys.dont_write_bytecode = True
+    from code_manifest import build_manifest, sha256
+    from pathlib import Path
+    import subprocess
+    import struct
+    try:
+        encoded = Path(path).read_bytes()
+        manifest = json.loads(encoded)
+        check(records[0].get('code_manifest_sha256') == sha256(encoded),
+              'code manifest hash differs from run metadata')
+        check(records[0].get('binary_sha256') == manifest.get('binary_sha256'),
+              'binary hash differs from run metadata')
+        check(manifest == build_manifest(binary), 'code manifest differs from final binary')
+    except (OSError, ValueError, struct.error, subprocess.CalledProcessError) as error:
+        raise Failure(f'code manifest: {error}') from error
+    ok('code manifest matches the run and final binary, including symbol extents and hashes')
+
+
 def results(records, test):
     """A test's trial results and its variants' input hashes."""
     trials = [t for t in by_type(records, "trial") if t["test"] == test]
@@ -858,11 +879,14 @@ def main():
     ap.add_argument("export")
     ap.add_argument("--report")
     ap.add_argument("--kernel-counts")
+    ap.add_argument("--code-manifest")
+    ap.add_argument("--binary")
     ap.add_argument("--same-results")
     ap.add_argument("--different-results")
     ap.add_argument("--test", type=int)
     args = ap.parse_args()
     try:
+        check(bool(args.code_manifest) == bool(args.binary), '--code-manifest and --binary are required together')
         records = load(args.export)
         variants = check_structure(records)
         check_trials(records)
@@ -875,6 +899,8 @@ def main():
         check_exposure(records, variants)
         if args.report:
             check_report(records, variants, args.report)
+        if args.code_manifest:
+            check_code_manifest(records, args.code_manifest, args.binary)
         if args.kernel_counts:
             check_kernel_counts(records, args.kernel_counts)
         for other, same in ((args.same_results, True), (args.different_results, False)):

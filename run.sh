@@ -11,4 +11,8 @@ esac
 commit=$(git describe --always --dirty 2>/dev/null) || commit=""
 # shellcheck disable=SC2086  # $flags is meant to split into words
 gcc $flags -DBUILD_FLAGS="\"$flags\"" -DBUILD_COMMIT="\"$commit\"" -o branch_bench branch_bench.c
+# Optional ELF provenance capture; ordinary runs retain their dependencies.
+if [ -n "${BRANCH_BENCH_MANIFEST:-}" ]; then
+    exec python3 .github/scripts/code_manifest.py ./branch_bench --output "$BRANCH_BENCH_MANIFEST" -- "$@"
+fi
 exec ./branch_bench "$@"
