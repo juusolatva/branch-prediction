@@ -445,6 +445,34 @@ static void json_escaping(void)
     puts("ok   JSON string escaping and same-file detection");
 }
 
+/* Provenance metadata accepts only canonical SHA-256 strings, regardless
+ * of the caller's environment. Exercise both numeric digit classes. */
+static void digest_environment(void)
+{
+    static const char digest[] = "0123456789abcdef0123456789abcdef"
+                                 "0123456789abcdef0123456789abcdef";
+    static const char invalid[] = "g123456789abcdef0123456789abcdef"
+                                  "0123456789abcdef0123456789abcdef";
+    const char *values[] = { NULL, "abc", invalid, digest };
+    for (unsigned i = 0; i < sizeof values / sizeof values[0]; i++) {
+        if (values[i]) assert(setenv("BRANCH_BENCH_TEST_DIGEST", values[i], 1) == 0);
+        else assert(unsetenv("BRANCH_BENCH_TEST_DIGEST") == 0);
+        FILE *f = tmpfile();
+        assert(f);
+        json_digest_env(f, "BRANCH_BENCH_TEST_DIGEST");
+        rewind(f);
+        char out[80] = {0};
+        assert(fread(out, 1, sizeof out - 1, f) > 0);
+        assert(fclose(f) == 0);
+        if (i == 3) {
+            assert(out[0] == '"' && out[65] == '"' && out[66] == '\0');
+            assert(strncmp(out + 1, digest, 64) == 0);
+        } else assert(strcmp(out, "null") == 0);
+    }
+    assert(unsetenv("BRANCH_BENCH_TEST_DIGEST") == 0);
+    puts("ok   provenance digests reject missing, short and nonhex environment values");
+}
+
 static void seeds(void)
 {
     const u64 saved = base_seed;
@@ -921,6 +949,7 @@ int main(void)
     pair_schedule();
     paired_cost();
     json_escaping();
+    digest_environment();
     kernels();
     threshold_inputs();
     bias_inputs();
