@@ -2,6 +2,7 @@
 """Real-binary provenance round trip and negative fixtures: BINARY."""
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -63,6 +64,16 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn('aliases the binary', result.stderr)
         self.assertEqual(code_manifest.sha256(source.read_bytes()), before)
+
+    def test_invalid_environment_digest(self):
+        path = self.path / 'invalid-env.jsonl'
+        env = dict(os.environ, BRANCH_BENCH_BINARY_SHA256='0'*63+'\n',
+                   BRANCH_BENCH_MANIFEST_SHA256='g'*64)
+        subprocess.run([str(BINARY), '-t', '1', '--size', '1K', '--reps', '1',
+                        '--json', str(path)], env=env, check=True, capture_output=True)
+        meta = check_export.load(path)[0]
+        self.assertIsNone(meta['binary_sha256'])
+        self.assertIsNone(meta['code_manifest_sha256'])
 
 
 if __name__ == '__main__':

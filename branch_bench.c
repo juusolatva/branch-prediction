@@ -2607,8 +2607,8 @@ static u8 *t5_input(const T5Row *r, T5Stats *st)
     log_input(r->variant, data, c->blocks * c->n, 1, st->ones);
     VariantInfo *v = variant_entry(r->variant);
     v->n_sites = c->n;
-    memcpy(v->site_ones, st->site_ones, c->n * sizeof *v->site_ones);
-    memcpy(v->site_period, st->site_period, c->n * sizeof *v->site_period);
+    memcpy(v->site_ones, st->site_ones, c->n * sizeof v->site_ones[0]);
+    memcpy(v->site_period, st->site_period, c->n * sizeof v->site_period[0]);
     return data;
 }
 
@@ -3340,6 +3340,24 @@ static void json_string_or_null(FILE *f, const char *s)
     else fputs("null", f);
 }
 
+/* The manifest wrapper supplies lowercase SHA-256 digests.  Reject other
+ * environment values and serialize numeric hex digits rather than arbitrary
+ * environment text. */
+static void json_digest_env(FILE *f, const char *name)
+{
+    const char *s = getenv(name);
+    if (!s || strlen(s) != 64 || strspn(s, "0123456789abcdef") != 64) {
+        fputs("null", f);
+        return;
+    }
+    fputc('"', f);
+    for (unsigned i = 0; i < 64; i++) {
+        const unsigned digit = (unsigned)(s[i] <= '9' ? s[i] - '0' : s[i] - 'a' + 10);
+        fprintf(f, "%x", digit);
+    }
+    fputc('"', f);
+}
+
 /* A double, or null where JSON has no number (inf, nan) or none applies. */
 static void json_double(FILE *f, int has, double v)
 {
@@ -3525,9 +3543,9 @@ static void write_meta(FILE *f)
     json_string(f, KERNEL_BACKEND);
     fprintf(f, ",\"results_ok\":%s", sanity_failed ? "false" : "true");
     fputs(",\"binary_sha256\":", f);
-    json_string_or_null(f, getenv("BRANCH_BENCH_BINARY_SHA256"));
+    json_digest_env(f, "BRANCH_BENCH_BINARY_SHA256");
     fputs(",\"code_manifest_sha256\":", f);
-    json_string_or_null(f, getenv("BRANCH_BENCH_MANIFEST_SHA256"));
+    json_digest_env(f, "BRANCH_BENCH_MANIFEST_SHA256");
     fputs(",\"build_flags\":", f);
     json_string_or_null(f, BUILD_FLAGS);
     fputs(",\"commit\":", f);
