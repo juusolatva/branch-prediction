@@ -239,6 +239,16 @@ Raspberry Pi 4 (Cortex-A72):
 These are observations on two machines that set the grid; they are not
 expected values for other CPUs.
 
+The [2026-11-01 replacement evidence analysis](docs/hardware-evidence-2026-11-01/README.md)
+checks 24 runs across native i5-8350U, i7-4770 and Raspberry Pi 4 systems,
+plus Ryzen 5 9600X under WSL2, using three seeds and six trials with both
+standard and research profiles. All reports, exports and archived binaries
+pass reconstruction and code checks. The Pi still shows changes between
+64 and 512 training periods, and later trials retain earlier measured
+exposure: 512 is a fixed preparation budget, not a universal steady-state
+claim. This evidence supports retaining the existing profiles; it does not
+recreate the missing historical pilot exports. Raw archives stay local.
+
 ### Known limitations
 
 - Code placement is not replicated: each kernel has one layout, so an
@@ -248,11 +258,16 @@ expected values for other CPUs.
   and reported, but larger N also means more code.
 - In Test 5 the block and pass loop branches are counted with the data
   branches; there is no per-branch attribution.
-- Test 5's seed spread (up to about 0.03 misses per data branch on the
-  Pi) limits how small a difference between cells means anything.
-- Only the i5-8350U and the Raspberry Pi 4 have been validated. On the
-  Pi the branch counter uses the speculative raw event 0x12 (the generic
-  event fails) while misses and cycles use generic events.
+- Test 5's seed spread limits how small a difference between cells means
+  anything. In the replacement research runs, the largest E512 range
+  across three seeds is about 0.039 misses per data branch on the Pi
+  and 0.053 under WSL2.
+- Native hardware evidence covers the recorded GCC builds on i5-8350U,
+  i7-4770 and Raspberry Pi 4; AMD evidence is from WSL2. Native AMD and
+  native Clang hardware acceptance remain unestablished by this campaign.
+  On the Pi the branch counter uses speculative raw event 0x12 while
+  misses and cycles use generic events; these branch totals cannot
+  validate retired-branch counts.
 
 For final-binary footprint and placement evidence on Linux ELF64 builds,
 capture a companion manifest while running the benchmark:
@@ -312,6 +327,41 @@ revision 3 or earlier (schema 1, or no export) with a Test 5 or 6 means the old
 tests, and nothing of theirs is comparable with revision 4. Correlation
 experiments are planned to return only as an explicitly experimental
 Test 10. `--size` and `--reps` no longer affect Tests 5 and 6.
+
+## Stage 4 development checks
+
+The first [Stage 4 milestone](docs/superpowers/plans/2026-11-01-stage4-layout-foundation.md)
+adds a development harness for generated jump layouts. It emits bounded
+x86-64/AArch64 code with sequential or permuted routes, three branch types,
+explicit spacing and placement, and counted termination. A restricted
+instruction/graph validator runs before any generated code executes;
+independent binutils disassembly checks the dumped instructions and graph.
+Executable mappings transition from writable to executable permissions.
+
+Run the native checks with GCC, Python 3 and binutils:
+
+```sh
+gcc -std=c99 -O2 -fno-tree-vectorize -fno-if-conversion -Wall -Wextra -pedantic -Werror \
+    -o /tmp/layout_test .github/scripts/layout_test.c .github/scripts/layout_abi.S
+python3 .github/scripts/check_layout.py /tmp/layout_test --output /tmp/layout-evidence
+```
+
+The output directory must be new or empty. It retains raw bytes, descriptors
+(including actual mapped entry addresses when execution succeeds), a final
+ELF manifest and `validated.json` binding the layouts to that harness binary.
+Keep the harness binary with these artifacts. Without `--output`, temporary
+artifacts are removed after the checks. The 68 layouts include large
+32,768-site bodies; twelve negative fixtures test the independent checker.
+The native assembly wrapper checks returned counts and integer callee-saved
+registers/stack restoration. Unsupported execution backends and failed
+executable mappings have explicit skip statuses.
+Native CI uses `--require-execution` to reject unexpected skips.
+
+This harness has no timing or PMU measurements. Tests 7–8 are not CLI options
+yet, and the ordinary benchmark remains revision 4 with its existing test
+selection, export and build dependencies. Runtime support currently targets
+little-endian Linux ELF64 ABIs. The emitter is compiled only when the harness
+includes `branch_bench.c` with `BRANCH_BENCH_LAYOUT_DEV` defined.
 
 ## Adding results
 

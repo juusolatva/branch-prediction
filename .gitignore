@@ -1,8 +1,13 @@
 branch_bench
 branch_bench_cov
+layout_test_cov
 fake_perf.so
 *.gcda
 *.gcno
 *.gcov
 coverage.xml
 build_wrapper_output/
+
+# Raw hardware evidence stays local; derived analyses live under docs/.
+/hardware-evidence-*.tar.gz
+/hardware-evidence-*/
