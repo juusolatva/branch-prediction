@@ -753,6 +753,17 @@ static void t5_inputs(void)
 {
     T5Stats st;
     u8 *data;
+    const T5Cell known = { 4, 8, 16, T5_RANDOM_WORDS };
+    u8 known_data[64];
+    for (unsigned b = 0; b < 16; b++)
+        for (unsigned site = 0; site < 4; site++)
+            known_data[b * 4 + site] = site ? (u8)((b >> (site - 1)) & 1u) : 0;
+    assert(t5_validate(&known, known_data, &st));
+    assert(st.site_ones[0] == 0 && st.site_period[0] == 1);
+    for (unsigned site = 1; site < 4; site++) {
+        assert(st.site_ones[site] == 4);
+        assert(st.site_period[site] == 1u << site);
+    }
     const T5Cell words = { 4, 8, 256, T5_RANDOM_WORDS };
     assert(t5_check(&words, &data, &st) == 1);
     assert(st.ones == count_ones(data, 256 * 4));

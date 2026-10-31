@@ -68,6 +68,7 @@
 #define DEFAULT_REPS  64           /* passes (tests 1/2/4/5); test 6 budget  */
 #define THRESHOLD     128          /* byte comparison threshold               */
 #define NUM_FUNCS     64           /* leaf targets, largest count (test 3)    */
+#define T5_MAX_SITES 512            /* largest fixed pattern kernel */
 #define T3_COUNTS     7            /* target counts 1, 2, 4, ... 64 (test 3)  */
 #define NUM_TESTS     6
 #define DEFAULT_TESTS 0xFu         /* tests run without -t: 1–4 (5 and 6 are opt-in) */
@@ -660,6 +661,9 @@ typedef struct {
     int         has_cond;
     u64         cond_true;   /* items per pass whose source condition holds */
     u64         input_hash;  /* fnv1a64() of the input buffer */
+    unsigned    n_sites;
+    unsigned    site_ones[T5_MAX_SITES]; /* ones in the first L bits */
+    unsigned    site_period[T5_MAX_SITES];
     int         n_params;
     const char *param_key[MAX_PARAMS];
     u64         param_val[MAX_PARAMS];
@@ -2223,6 +2227,8 @@ typedef struct {
     u64      ones;           /* ones per pass, all sites */
     unsigned distinct;       /* distinct streams among the n sites */
     unsigned short_period;   /* sites whose fundamental period is below l */
+    unsigned site_ones[T5_MAX_SITES];
+    unsigned site_period[T5_MAX_SITES];
 } T5Stats;
 
 static unsigned log2_exact(unsigned v)
@@ -2339,7 +2345,7 @@ static int t5_validate(const T5Cell *c, const u8 *data, T5Stats *st)
     const unsigned n = c->n;
     const unsigned l = c->l;
     memset(st, 0, sizeof *st);
-    if (l == 0 || c->blocks < l || c->blocks % l != 0) return 0;   /* at least one period */
+    if (n == 0 || n > T5_MAX_SITES || l == 0 || c->blocks < l || c->blocks % l != 0) return 0;   /* at least one period */
     u8 *streams = calloc((size_t)n * l, 1);
     if (!streams) { perror("calloc"); exit(1); }
     int ok = 1;
@@ -2349,8 +2355,10 @@ static int t5_validate(const T5Cell *c, const u8 *data, T5Stats *st)
             ok = 0;
             break;
         }
-        st->ones += count_ones(ss, l) * (c->blocks / l);
-        st->short_period += fundamental_period(ss, l) < l;
+        st->site_ones[s] = (unsigned)count_ones(ss, l);
+        st->site_period[s] = (unsigned)fundamental_period(ss, l);
+        st->ones += (u64)st->site_ones[s] * (c->blocks / l);
+        st->short_period += st->site_period[s] < l;
         st->distinct += !t5_seen_before(streams, s, l);
     }
     free(streams);
@@ -2599,6 +2607,10 @@ static u8 *t5_input(const T5Row *r, T5Stats *st)
         return NULL;
     }
     log_input(r->variant, data, c->blocks * c->n, 1, st->ones);
+    VariantInfo *v = variant_entry(r->variant);
+    v->n_sites = c->n;
+    memcpy(v->site_ones, st->site_ones, c->n * sizeof *v->site_ones);
+    memcpy(v->site_period, st->site_period, c->n * sizeof *v->site_period);
     return data;
 }
 
@@ -3521,6 +3533,10 @@ static void write_meta(FILE *f)
     fprintf(f, ",\"alignment_policy\":\"%s\",\"seed\":%" PRIu64,
             strstr(BUILD_FLAGS, "mbranches-within-32B-boundaries") ? "jcc-32B" : "undeclared",
             base_seed);
+    fputs(",\"site_stats_version\":1,\"prng\":\"xorshift64-13-7-17/splitmix64-v1\","
+          "\"profile_revision\":1", f);
+    fprintf(f, ",\"t5_min_execs\":%" PRIu64 ",\"t5_point_budget\":%" PRIu64,
+            t5_profiles[profile].min_execs, t5_profiles[profile].budget);
     write_tests_meta(f);
     fprintf(f, ",\"profile\":\"%s\"", profile_names[profile]);
     fprintf(f, ",\"size\":%zu,\"reps\":%u,\"trials\":%d,\"training_runs\":%d,"
@@ -3623,6 +3639,15 @@ static void write_variants(FILE *f)
         else fputs("null", f);
         fputs(",\"params\":", f);
         write_params(f, v);
+        fputs(",\"site_stats\":", f);
+        if (!v->n_sites) fputs("null", f);
+        else {
+            fputc('[', f);
+            for (unsigned site = 0; site < v->n_sites; site++)
+                fprintf(f, "%s{\"ones\":%u,\"period\":%u}", site ? "," : "",
+                        v->site_ones[site], v->site_period[site]);
+            fputc(']', f);
+        }
         fputs("}\n", f);
     }
 }

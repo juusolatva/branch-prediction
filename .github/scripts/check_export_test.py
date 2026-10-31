@@ -5,6 +5,8 @@ import importlib.util
 from pathlib import Path
 import unittest
 import tempfile
+import sys
+sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('checker', Path(__file__).with_name('check_export.py'))
@@ -97,6 +99,17 @@ class IntegrityTests(unittest.TestCase):
         text = (ROOT / 'examples/i5-8350U-standard.md').read_text()
         row = next(s for s in text.splitlines() if s.startswith('| Sorted |'))
         self.reject_report(text.replace(row, row+'\n'+row.replace('Sorted', 'Invented'), 1), 'row labels')
+
+    def test_site_statistics_corruption(self):
+        self.records[0]['site_stats_version'] = 1
+        variants = {(v['test'], v['variant']): v for v in self.records if v['type'] == 'variant'}
+        for (test, _), v in variants.items():
+            v['site_stats'] = checker.reconstructed_stats(self.records[0]['seed'], v['params']) if test == 5 else None
+        checker.check_site_stats(self.records, variants)
+        stats = next(v['site_stats'] for (test, _), v in variants.items() if test == 5)
+        stats[0]['period'] += 1
+        with self.assertRaisesRegex(checker.Failure, 'reconstructed streams'):
+            checker.check_site_stats(self.records, variants)
 
 
 if __name__ == '__main__':

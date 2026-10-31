@@ -567,6 +567,78 @@ def check_t5_params(variants):
         ok(f"Test 5: {len(rows)} rows have consistent cell parameters and footprints")
 
 
+MASK64 = (1 << 64) - 1
+
+
+def splitmix64(x):
+    x = (x + 0x9e3779b97f4a7c15) & MASK64
+    x = ((x ^ (x >> 30)) * 0xbf58476d1ce4e5b9) & MASK64
+    x = ((x ^ (x >> 27)) * 0x94d049bb133111eb) & MASK64
+    return x ^ (x >> 31)
+
+
+def stream_rng(seed, config, site):
+    state = splitmix64(splitmix64(splitmix64(seed ^ splitmix64(5)) ^ config) ^ site)
+    state = state or 0xdeadbeefcafe1234
+    while True:
+        state ^= (state << 13) & MASK64
+        state ^= state >> 7
+        state ^= (state << 17) & MASK64
+        yield state
+
+
+def reconstructed_stats(seed, prm):
+    """Independent reconstruction of first-period statistics, in site order."""
+    n, length, family = prm['N'], prm['L'], prm['family']
+    result = []
+    for site in range(n):
+        if family == 0:
+            rng = stream_rng(seed, (n << 20) | length, site)
+            word = ''.join(f'{next(rng):064b}' for _ in range((length+63)//64))[:length]
+        elif family == 4:
+            rng = stream_rng(seed, 0x7fffffff, site)
+            word = list('1' * (length//2) + '0' * (length//2))
+            for i in range(length-1, 0, -1):
+                bound = i+1
+                reject = ((1 << 64) - bound) % bound
+                draw = next(rng)
+                while draw < reject:
+                    draw = next(rng)
+                j = draw % bound
+                word[i], word[j] = word[j], word[i]
+            word = ''.join(word)
+        elif family == 3:
+            # Every de Bruijn word has exactly half ones and full period.
+            result.append({'ones': length//2, 'period': length})
+            continue
+        else:
+            word = '0' * length if family == 1 else '01' * (length//2)
+        period = next(p for p in range(1, length+1) if length % p == 0 and
+                      word == word[:p] * (length//p))
+        result.append({'ones': word.count('1'), 'period': period})
+    return result
+
+
+def check_site_stats(records, variants):
+    version = records[0].get('site_stats_version')
+    if version is None:     # Historical schema-2 exports precede this addition.
+        return
+    check(version == 1, f'unsupported site_stats_version {version}')
+    for key, v in variants.items():
+        stats = v.get('site_stats')
+        prm = v.get('params') or {}
+        if key[0] != 5 or prm.get('skipped'):
+            check(stats is None, f'variant {key}: unexpected site statistics')
+            continue
+        want = reconstructed_stats(records[0]['seed'], prm)
+        check(stats == want, f'variant {key}: site statistics differ from reconstructed streams')
+        ones = sum(s['ones'] for s in want) * (prm['blocks']//prm['L'])
+        short = sum(s['period'] < prm['L'] for s in want)
+        check(prm['ones'] == ones and prm['short_period'] == short,
+              f'variant {key}: aggregate statistics differ from site statistics')
+    ok('per-site bias and fundamental periods match independently reconstructed streams')
+
+
 def check_exposure(records, variants):
     """Replays Test 5's training and timed calls in run order: each trial's
     exposure_before is its kernel's per-site executions before the timed
@@ -799,6 +871,7 @@ def main():
         check_bias(variants)
         check_loop_params(variants)
         check_t5_params(variants)
+        check_site_stats(records, variants)
         check_exposure(records, variants)
         if args.report:
             check_report(records, variants, args.report)

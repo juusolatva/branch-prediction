@@ -253,6 +253,15 @@ expected values for other CPUs.
   Pi the branch counter uses the speculative raw event 0x12 (the generic
   event fails) while misses and cycles use generic events.
 
+Test 5 exports `site_stats` in site order: each entry records the number of
+ones in its first L bits (bias = ones/L) and its actual fundamental period.
+New exports declare `site_stats_version: 1`; other tests and skipped cells
+have `site_stats: null`. The checker independently reconstructs these
+statistics from the seed. Historical schema-2 exports without the version
+remain readable. Metadata also names the PRNG, profile revision and Test 5
+minimum measured executions and point budget. These additive fields do not
+change the workloads or benchmark revision.
+
 ## Seeds and revisions
 
 Tests 1–5 build their inputs from their own seeds, derived from a base seed,
