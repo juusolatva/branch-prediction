@@ -131,7 +131,8 @@ own for an unpaired row). A row that participates in two comparisons—the
 shuffled rows of Test 2 and the branch rows of Test 4—pools both sets of
 trials. The trial with the median time (the lower middle for an even
 count) is reported, together with the fastest–slowest range at `-n > 1`,
-so you can see how noisy the run was.
+so you can see how noisy the run was. Help, the banner and the report header
+describe this per-comparison count and Test 5’s preparation exception.
 
 Every measured trial, also with the default `-n 1`, follows one untimed
 training run of the same variant (Test 5 instead trains a fixed number of

@@ -113,8 +113,10 @@ if grep -q '^### Test [56] ' "$dir/report.md"; then
     echo "FAIL default report.md contains an opt-in test"; fail=1
 fi
 # ... and describe the training and pairing protocol when trials > 1.
-grep -q '^_Median of 3 trials per variant; each trial follows one untimed training run' "$dir/report.md" ||
+grep -q '^_Median over 3 trials per comparison or unpaired row; rows in two comparisons pool both sets of trials' "$dir/report.md" ||
     { echo "FAIL report.md lacks the trial protocol line"; fail=1; }
+grep -q 'Test 5: exact complete-period exposure' "$dir/report.md" ||
+    { echo "FAIL report.md lacks the Test 5 preparation exception"; fail=1; }
 # ... and say nothing about affinity unless --cpu was given.
 if grep -q 'CPU affinity\|Pinned to' "$dir/report.md"; then echo "FAIL default report mentions affinity"; fail=1; fi
 # ... and record the compiler that built it.

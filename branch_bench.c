@@ -143,7 +143,7 @@ static size_t   size  = DEFAULT_SIZE;  /* --size: elements per array (tests 1/2/
                                           calls per trial (test 3) */
 static unsigned reps  = DEFAULT_REPS;  /* --reps: passes over the array per trial
                                           (tests 1/2/4) */
-static int      trials = 1;            /* -n/--trials: measured trials per variant, each
+static int      trials = 1;            /* -n/--trials: measured trials per stream, each
                                           after TRAIN_RUNS untimed runs */
 static unsigned tests_selected = 0;    /* -t/--test bitmask (bit n-1 = test n);
                                           0 = DEFAULT_TESTS (1–4) */
@@ -3813,9 +3813,10 @@ static void print_usage(const char *prog)
     printf("Usage: %s [options]\n"
            "  -o, --output <file>  write a formatted Markdown report there\n"
            "                       (in addition to the normal console output)\n"
-           "  -n, --trials <N>     measure each variant N times (1–%d), each trial\n"
-           "                       after one untimed training run, and report the\n"
-           "                       median trial (default: 1)\n"
+           "  -n, --trials <N>     N trials per comparison or unpaired row (1–%d)\n"
+           "                       pool rows across comparisons; show median (default: 1)\n"
+           "                       train once before each trial; Test 5 instead trains\n"
+           "                       exact complete-period exposure\n"
            "  -t, --test <N>       run only test N (1–%d); repeat to run several\n"
            "                       (default: tests 1–4; tests 5–6 run only when selected)\n"
            "      --hard           run all tests, including the hard tests 5 and 6\n"
@@ -3978,8 +3979,8 @@ static void print_banner(const char *tests_list)
     if (seed_given)
         printf("  Seed:            %20" PRIu64 "\n", base_seed);
     if (trials > 1)
-        printf("  Trials:          %10d per variant (median shown; each after 1 untimed "
-               "training run, AB/BA order)\n", trials);
+        printf("  Trials:          %10d per comparison or unpaired row (pooled median; AB/BA)\n"
+               "  Training:        1 untimed run per trial; Test 5: exact complete-period exposure\n", trials);
     if (hard_selected)
         printf("  Tests:           %10s (all, with --hard)\n", tests_list);
     else if (tests_selected)
@@ -4048,9 +4049,11 @@ static void write_report_header(FILE *report, const char *tests_list)
     if (BUILD_COMMIT[0])
         fprintf(report, "_Commit: `%s`_\n\n", BUILD_COMMIT);
     if (trials > 1)
-        fprintf(report, "_Median of %d trials per variant; each trial follows one "
-                        "untimed training run, and paired variants alternate AB/BA. "
-                        "Range is the fastest–slowest trial._\n\n", trials);
+        fprintf(report, "_Median over %d trials per comparison or unpaired row; "
+                        "rows in two comparisons pool both sets of trials (Test 2 shuffled "
+                        "and Test 4 branch rows). Each trial follows one untimed training "
+                        "run (Test 5: exact complete-period exposure); paired variants "
+                        "alternate AB/BA. Range is the fastest–slowest trial._\n\n", trials);
     if (hard_selected)
         fprintf(report, "_All tests were run (--hard), including the hard tests 5 and 6._\n\n");
     else if (tests_selected)
