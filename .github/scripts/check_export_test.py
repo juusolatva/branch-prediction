@@ -90,6 +90,7 @@ class IntegrityTests(unittest.TestCase):
         for line, message in [('### Test 1 — Threshold Sum', 'duplicate.*section'),
                               ('| Sorted |', 'duplicate.*row'),
                               ('**Slowdown:**', 'summary'),
+                              ('**Effective user-cycle rate during measurements:**', 'summary'),
                               ('**Loop-exit curve:**', 'duplicate.*curve')]:
             with self.subTest(line=line):
                 actual = next(s for s in text.splitlines() if s.startswith(line))

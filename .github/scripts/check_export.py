@@ -28,6 +28,7 @@ below must change together with branch_bench.c (JSON_SCHEMA,
 BENCH_REVISION, COST_MIN_MISSES_PER_PAIR, T2_ROWS).
 
 Usage: check_export.py EXPORT [--report REPORT.md] [--kernel-counts FILE]
+                       [--code-manifest MANIFEST --binary BINARY]
                        [--same-results OTHER --test N]
                        [--different-results OTHER --test N]
 
@@ -752,6 +753,11 @@ def check_report(records, variants, path):
     trials = by_type(records, "trial")
     several = records[0]["trials"] > 1
     check(set(sections) == set(records[0]['tests']), 'report sections differ from selected tests')
+    rate_lines = [line for section in sections.values() for line in section.splitlines()
+                  if line.startswith('**Effective user-cycle rate during measurements:**')]
+    rate = records[0].get('effective_user_cycle_ghz')
+    expected_rate = [f'**Effective user-cycle rate during measurements:** {rate:.2f} GHz'] if rate else []
+    check(rate_lines == expected_rate, 'effective user-cycle rate summary differs (missing, unexpected or duplicate summary)')
     for test, section in sections.items():
         expected = [v['label'] for (t, _), v in variants.items() if t == test and
                     not (v.get('params') or {}).get('skipped')]

@@ -53,14 +53,16 @@ class ManifestTests(unittest.TestCase):
             check_export.check_code_manifest(self.records, self.manifest, changed)
 
     def test_output_alias(self):
+        source = self.path / 'original-binary'
+        source.write_bytes(BINARY.read_bytes())
         alias = self.path / 'alias'
-        alias.hardlink_to(BINARY)
-        before = code_manifest.sha256(BINARY.read_bytes())
+        alias.hardlink_to(source)
+        before = code_manifest.sha256(source.read_bytes())
         result = subprocess.run([sys.executable, str(Path(__file__).with_name('code_manifest.py')),
-                                 str(BINARY), '--output', str(alias)], capture_output=True, text=True)
+                                 str(source), '--output', str(alias)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
         self.assertIn('aliases the binary', result.stderr)
-        self.assertEqual(code_manifest.sha256(BINARY.read_bytes()), before)
+        self.assertEqual(code_manifest.sha256(source.read_bytes()), before)
 
 
 if __name__ == '__main__':
