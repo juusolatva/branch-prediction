@@ -131,7 +131,8 @@ own for an unpaired row). A row that participates in two comparisons—the
 shuffled rows of Test 2 and the branch rows of Test 4—pools both sets of
 trials. The trial with the median time (the lower middle for an even
 count) is reported, together with the fastest–slowest range at `-n > 1`,
-so you can see how noisy the run was.
+so you can see how noisy the run was. Help, the banner and the report header
+describe this per-comparison count and Test 5’s preparation exception.
 
 Every measured trial, also with the default `-n 1`, follows one untimed
 training run of the same variant (Test 5 instead trains a fixed number of
@@ -253,6 +254,34 @@ expected values for other CPUs.
   Pi the branch counter uses the speculative raw event 0x12 (the generic
   event fails) while misses and cycles use generic events.
 
+For final-binary footprint and placement evidence on Linux ELF64 builds,
+capture a companion manifest while running the benchmark:
+
+```sh
+BRANCH_BENCH_MANIFEST=run.code.json ./run.sh --hard --profile quick --json run.jsonl -o run.md
+python3 .github/scripts/check_export.py run.jsonl --report run.md --code-manifest run.code.json --binary ./branch_bench
+```
+
+This optional path requires Python 3 and binutils (`nm`, `objdump`). It records
+symbol extents and file offsets, link addresses and offsets modulo 32/64,
+and hashes of the binary, symbol bytes and disassembly for every kernel
+and all 64 leaf targets. The export binds the binary and manifest by SHA-256.
+Keep all four artifacts together. For an existing build, use
+`python3 .github/scripts/code_manifest.py ./branch_bench --output run.code.json -- --json run.jsonl`.
+`NM` and `OBJDUMP` select cross tools when creating a manifest without running
+it (omit `--`). Link addresses exclude the runtime load bias under PIE/ASLR;
+this records one static layout, not replicated placements or a code-generation
+validation certificate. Stripped binaries and unsupported formats fail explicitly.
+
+Test 5 exports `site_stats` in site order: each entry records the number of
+ones in its first L bits (bias = ones/L) and its actual fundamental period.
+New exports declare `site_stats_version: 1`; other tests and skipped cells
+have `site_stats: null`. The checker independently reconstructs these
+statistics from the seed. Historical schema-2 exports without the version
+remain readable. Metadata also names the PRNG, profile revision and Test 5
+minimum measured executions and point budget. These additive fields do not
+change the workloads or benchmark revision.
+
 ## Seeds and revisions
 
 Tests 1–5 build their inputs from their own seeds, derived from a base seed,
@@ -298,7 +327,9 @@ Test 3 labels). Suffixes such as `(WSL2)` in headings, and clocks where
 Linux reports none, were added by hand.
 
 Keep revision 4 runs in a clearly labelled subsection, separate from the
-historical revision 1 data. For all six tests use
+historical revision 1 data. When adding the first newer entry, update the
+RESULTS.md opening notice so “all entries” no longer describes revision 1.
+For all six tests use
 `./run.sh --hard -n 6 -o hard.md` and give that run its own subsection;
 its final effective user-cycle rate covers all six tests.
 

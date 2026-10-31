@@ -49,6 +49,9 @@ jobs:
           if [ "$RUNNER_ARCH" = X64 ]; then BENCH_FLAGS="$BENCH_FLAGS $JCC_FLAGS"; fi
           gcc $BENCH_FLAGS $WARN_FLAGS -o branch_bench branch_bench.c
 
+      - name: Validate final-binary code manifest
+        run: python3 .github/scripts/code_manifest_test.py ./branch_bench
+
       - name: Build without perf support (non-Linux path)
         run: gcc $BENCH_FLAGS $WARN_FLAGS -U__linux__ -c -o /dev/null branch_bench.c
 

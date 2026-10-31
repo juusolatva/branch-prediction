@@ -3,14 +3,14 @@
  *
  * Tests that contrast predictable vs unpredictable branching to measure the
  * real CPU cost of branch misprediction.  Tests 1-4 run by default; tests
- * 5-6 probe longer-range behaviour and run only with -t or --hard:
+ * 5-6 probe pattern learning and loop exits, selected with -t or --hard:
  *
  *  Test 1 — Threshold Sum       sorted vs shuffled array              (classic direct-branch demo)
  *  Test 2 — Bias and Ordering  5 biases × periodic/clustered/shuffled (bias vs sequence structure)
  *  Test 3 — Indirect Dispatch   cyclic vs shuffled, 1–64 targets       (indirect branch predictor)
  *  Test 4 — Branch vs Branchless sorted/shuffled × branch/arithmetic (branchless per order)
- *  Test 5 — Pattern Learnability de Bruijn periods 32..2048 vs random (pattern length, opt-in)
- *  Test 6 — Correlation Distance B copies A after d fillers vs random (correlation reach, opt-in)
+ *  Test 5 — Pattern Learnability N sites × L-bit streams, controls   (pattern learning, opt-in)
+ *  Test 6 — Loop Exits           counted inner loops, same branch    (loop exits, opt-in)
  *
  * On Linux, hardware counters are read via perf_event_open(2) when the kernel
  * allows it (in a VM only if the hypervisor exposes a virtual PMU, which
@@ -24,13 +24,13 @@
  *
  * Note: -fno-tree-vectorize prevents SIMD rewriting that would bypass branches.
  *       -fno-if-conversion keeps if-else as actual branch instructions (not CMOV)
- *       in the C kernels with a data branch (Test 6, and the C fallback of
- *       Tests 1, 2, 4 and 5 on architectures without the asm kernels).
+ *       in the C fallback of Tests 1, 2, 4 and 5 on architectures without
+ *       the asm kernels.
  *       Test 4's branchless variant uses arithmetic masks — unaffected by these flags.
  *       clang rejects -fno-if-conversion and has no equivalent; it builds with
  *       -fno-vectorize -fno-slp-vectorize instead.  The asm kernels keep their
- *       branches, but clang (18-22) makes Test 6's C kernel branchless, so its
- *       clang timings don't show the misprediction cost.
+ *       data branches and Test 6's counted loops independently of these flags.
+ *       Validate every compiler/backend with the code-generation checks.
  *
  * Run:
  *   ./branch_bench
@@ -64,10 +64,11 @@
 #endif
 
 /* ── Tuneable parameters ─────────────────────────────────────────────────── */
-#define DEFAULT_SIZE  (1u << 22)   /* 4 194 304 elements (tests 1/2/4/5/6) or calls (test 3) */
-#define DEFAULT_REPS  64           /* passes (tests 1/2/4/5); test 6 budget  */
+#define DEFAULT_SIZE  (1u << 22)   /* 4 194 304 elements (tests 1/2/4) or calls (test 3) */
+#define DEFAULT_REPS  64           /* passes (tests 1/2/4); tests 5/6 use profiles  */
 #define THRESHOLD     128          /* byte comparison threshold               */
 #define NUM_FUNCS     64           /* leaf targets, largest count (test 3)    */
+#define T5_MAX_SITES 512            /* largest fixed pattern kernel */
 #define T3_COUNTS     7            /* target counts 1, 2, 4, ... 64 (test 3)  */
 #define NUM_TESTS     6
 #define DEFAULT_TESTS 0xFu         /* tests run without -t: 1–4 (5 and 6 are opt-in) */
@@ -83,7 +84,7 @@
 #define T2_BIASES      5
 #define T2_PERIOD      16
 
-/* Test 5: de Bruijn pattern orders k (periods 2^k) and the random reference */
+/* Test 5: de Bruijn control orders k (periods 2^k) */
 #define DB_MIN_ORDER   5
 #define DB_MAX_ORDER   11
 #define DB_MAX_PERIOD  (1u << DB_MAX_ORDER)
@@ -142,7 +143,7 @@ static size_t   size  = DEFAULT_SIZE;  /* --size: elements per array (tests 1/2/
                                           calls per trial (test 3) */
 static unsigned reps  = DEFAULT_REPS;  /* --reps: passes over the array per trial
                                           (tests 1/2/4) */
-static int      trials = 1;            /* -n/--trials: measured trials per variant, each
+static int      trials = 1;            /* -n/--trials: measured trials per stream, each
                                           after TRAIN_RUNS untimed runs */
 static unsigned tests_selected = 0;    /* -t/--test bitmask (bit n-1 = test n);
                                           0 = DEFAULT_TESTS (1–4) */
@@ -536,12 +537,11 @@ static int trial_count(void)
     return trials;
 }
 
-/* Work done per trial, for the misses-per-item column: elements processed
- * (tests 1/2/4/5, all passes), indirect calls made (test 3) or blocks run
- * (test 6, all passes). */
+/* Work per trial: elements (Tests 1/2/4, all passes), indirect calls
+ * (Test 3), data-branch executions (Test 5), or completed loops (Test 6). */
 typedef struct {
     u64         count;
-    const char *unit;      /* "elem", "call" or "block" */
+    const char *unit;      /* "elem", "call", "branch" or "loop" */
 } Work;
 
 /* ─────────────────────────────────────────────────────────────────────────
@@ -660,6 +660,9 @@ typedef struct {
     int         has_cond;
     u64         cond_true;   /* items per pass whose source condition holds */
     u64         input_hash;  /* fnv1a64() of the input buffer */
+    unsigned    n_sites;
+    unsigned    site_ones[T5_MAX_SITES]; /* ones in the first L bits */
+    unsigned    site_period[T5_MAX_SITES];
     int         n_params;
     const char *param_key[MAX_PARAMS];
     u64         param_val[MAX_PARAMS];
@@ -1307,6 +1310,18 @@ static void check_result(const char *what, u64 got, u64 want)
     sanity_failed = 1;
 }
 
+/* Check every logged observation, including nonmedian trials and every
+ * comparison contributing to a pooled row.  This runs outside timing and
+ * before the row or its pair summaries are published. */
+static void check_results(int variant, const char *what, u64 want)
+{
+    for (int i = 0; i < trial_log_len; i++) {
+        const TrialRecord *t = &trial_log[i];
+        if (t->test == current_test && t->variant == variant)
+            check_result(what, t->r.result, want);
+    }
+}
+
 /* Tests 1 and 4: one random byte array, as a sorted and a shuffled copy, so
  * both orders hold the same multiset.  Uses the current rng_state, so each
  * test keeps its own seed. */
@@ -1458,8 +1473,8 @@ static void run_test1(FILE *report)
                  rr, 1, sum_threshold(shuffled, len, reps), pair);
 
     free(sorted); free(shuffled);
-    check_result("Test 1 sorted", rs.result, want);
-    check_result("Test 1 shuffled", rr.result, want);
+    check_results(0, "Test 1 sorted", want);
+    check_results(1, "Test 1 shuffled", want);
 
     const Work work = { (u64)len * reps, "elem" };
     const ReportRow rows[] = {
@@ -1789,7 +1804,7 @@ static void measure_bias(int b, u8 *const bufs[3], size_t len,
                  rows[v + 2].r, v + 2, count_decisions(shuffled, len, reps), *pair_c);
     const u64 want = (u64)want_ones * reps;
     for (int k = 0; k < 3; k++)
-        check_result(rows[v + k].label, rows[v + k].r.result, want);
+        check_results(v + k, rows[v + k].label, want);
 }
 
 /* A constant-0 or constant-1 control row, measured alone. */
@@ -1800,7 +1815,7 @@ static void measure_constant(u8 *buf, size_t len, int one, ReportRow rows[T2_ROW
     memset(buf, one, len);
     log_input(v, buf, len, 1, ones);
     MEASURE(rows[v].r, v, count_decisions(buf, len, reps));
-    check_result(rows[v].label, rows[v].r.result, ones * reps);
+    check_results(v, rows[v].label, ones * reps);
 }
 
 static void run_test2(FILE *report)
@@ -1982,8 +1997,8 @@ static void measure_targets(int i, u8 *cyclic, u8 *shuffled, size_t len,
     log_input(2 * i + 1, shuffled, len, 0, 0);
     MEASURE_PAIR(rows[2 * i].r, 2 * i, dispatch_indexed(cyclic, len),
                  rows[2 * i + 1].r, 2 * i + 1, dispatch_indexed(shuffled, len), *pair);
-    check_result(rows[2 * i].label, rows[2 * i].r.result, dispatch_reference(cyclic, len));
-    check_result(rows[2 * i + 1].label, rows[2 * i + 1].r.result,
+    check_results(2 * i, rows[2 * i].label, dispatch_reference(cyclic, len));
+    check_results(2 * i + 1, rows[2 * i + 1].label,
                  dispatch_reference(shuffled, len));
 }
 
@@ -2103,7 +2118,7 @@ static void run_test4(FILE *report)
     /* Every row is checked against the reference, so no anti-DCE sink is
      * needed. */
     for (int v = 0; v < 4; v++)
-        check_result(rows[v].label, rows[v].r.result, want);
+        check_results(v, rows[v].label, want);
 
     const Work work = { (u64)len * reps, "elem" };
     emit_rows(report, "Test 4 — Branch vs Branchless",
@@ -2124,14 +2139,13 @@ static void run_test4(FILE *report)
 
 /* ═══════════════════════════════════════════════════════════════════════════
  *
- *  TEST 5 — Pattern Learnability: de Bruijn patterns vs random  (opt-in)
+ *  TEST 5 — Pattern Learnability Matrix (opt-in)
  *
- *  Runs Test 2's count_decisions() kernel on repeating binary de Bruijn
- *  sequences of orders k = 5..11 (periods 32..2048, half ones), tiled over
- *  the array, and on random 50% ones.  Every k-bit window of a period is
- *  distinct, so k previous outcomes identify the position.  The results show
- *  how well this kernel's data branch learns each period; they do not
- *  measure a predictor's capacity or history length.
+ *  Fixed pattern_sites_N kernels execute N static data branches per block,
+ *  each on its own L-bit stream. Profiles control footprints, complete-period
+ *  training exposure and measured work. Random-word cells form the matrix;
+ *  constant, alternating, de Bruijn and balanced-random streams are controls.
+ *  Results describe these kernels, not predictor capacity or history length.
  *
  * ═══════════════════════════════════════════════════════════════════════════ */
 
@@ -2211,6 +2225,8 @@ typedef struct {
     u64      ones;           /* ones per pass, all sites */
     unsigned distinct;       /* distinct streams among the n sites */
     unsigned short_period;   /* sites whose fundamental period is below l */
+    unsigned site_ones[T5_MAX_SITES];
+    unsigned site_period[T5_MAX_SITES];
 } T5Stats;
 
 static unsigned log2_exact(unsigned v)
@@ -2327,7 +2343,7 @@ static int t5_validate(const T5Cell *c, const u8 *data, T5Stats *st)
     const unsigned n = c->n;
     const unsigned l = c->l;
     memset(st, 0, sizeof *st);
-    if (l == 0 || c->blocks < l || c->blocks % l != 0) return 0;   /* at least one period */
+    if (n == 0 || n > T5_MAX_SITES || l == 0 || c->blocks < l || c->blocks % l != 0) return 0;   /* at least one period */
     u8 *streams = calloc((size_t)n * l, 1);
     if (!streams) { perror("calloc"); exit(1); }
     int ok = 1;
@@ -2337,8 +2353,10 @@ static int t5_validate(const T5Cell *c, const u8 *data, T5Stats *st)
             ok = 0;
             break;
         }
-        st->ones += count_ones(ss, l) * (c->blocks / l);
-        st->short_period += fundamental_period(ss, l) < l;
+        st->site_ones[s] = (unsigned)count_ones(ss, l);
+        st->site_period[s] = (unsigned)fundamental_period(ss, l);
+        st->ones += (u64)st->site_ones[s] * (c->blocks / l);
+        st->short_period += st->site_period[s] < l;
         st->distinct += !t5_seen_before(streams, s, l);
     }
     free(streams);
@@ -2587,6 +2605,10 @@ static u8 *t5_input(const T5Row *r, T5Stats *st)
         return NULL;
     }
     log_input(r->variant, data, c->blocks * c->n, 1, st->ones);
+    VariantInfo *v = variant_entry(r->variant);
+    v->n_sites = c->n;
+    memcpy(v->site_ones, st->site_ones, c->n * sizeof v->site_ones[0]);
+    memcpy(v->site_period, st->site_period, c->n * sizeof v->site_period[0]);
     return data;
 }
 
@@ -2639,7 +2661,7 @@ static int measure_t5_row(const T5Row *r, ReportRow *row)
         break;
     }
     row->r = representative(current_test, v);
-    check_result("Test 5 pattern", row->r.result, st.ones * passes);
+    check_results(v, "Test 5 pattern", st.ones * passes);
     free(data);
     return 1;
 }
@@ -2670,8 +2692,8 @@ static int measure_t5_pair(const T5Row *ra, const T5Row *rb, ReportRow *a, Repor
     }
     a->r = representative(current_test, ra->variant);
     b->r = representative(current_test, rb->variant);
-    check_result("Test 5 pattern", a->r.result, sa.ones * passes);
-    check_result("Test 5 pattern", b->r.result, sb.ones * passes);
+    check_results(ra->variant, "Test 5 pattern", sa.ones * passes);
+    check_results(rb->variant, "Test 5 pattern", sb.ones * passes);
     *pair = p;
     free(da);
     free(db);
@@ -3126,7 +3148,7 @@ static void measure_loop(int v, const T6Row *t, ReportRow *row, Work *work)
         MEASURE(row->r, v, loop_exit(c, loops));
     else
         MEASURE(row->r, v, loop_exit_body2(c, loops));
-    check_result("Test 6 loop", row->r.result, t6_reference(t));
+    check_results(v, "Test 6 loop", t6_reference(t));
 }
 
 /* A curve cell: value / per with three decimals, or "–" without the counter. */
@@ -3318,6 +3340,24 @@ static void json_string_or_null(FILE *f, const char *s)
     else fputs("null", f);
 }
 
+/* The manifest wrapper supplies lowercase SHA-256 digests.  Reject other
+ * environment values and serialize numeric hex digits rather than arbitrary
+ * environment text. */
+static void json_digest_env(FILE *f, const char *name)
+{
+    const char *s = getenv(name);
+    if (!s || strlen(s) != 64 || strspn(s, "0123456789abcdef") != 64) {
+        fputs("null", f);
+        return;
+    }
+    fputc('"', f);
+    for (unsigned i = 0; i < 64; i++) {
+        const unsigned digit = (unsigned)(s[i] <= '9' ? s[i] - '0' : s[i] - 'a' + 10);
+        fprintf(f, "%x", digit);
+    }
+    fputc('"', f);
+}
+
 /* A double, or null where JSON has no number (inf, nan) or none applies. */
 static void json_double(FILE *f, int has, double v)
 {
@@ -3502,6 +3542,10 @@ static void write_meta(FILE *f)
     fputs(",\"kernel_backend\":", f);
     json_string(f, KERNEL_BACKEND);
     fprintf(f, ",\"results_ok\":%s", sanity_failed ? "false" : "true");
+    fputs(",\"binary_sha256\":", f);
+    json_digest_env(f, "BRANCH_BENCH_BINARY_SHA256");
+    fputs(",\"code_manifest_sha256\":", f);
+    json_digest_env(f, "BRANCH_BENCH_MANIFEST_SHA256");
     fputs(",\"build_flags\":", f);
     json_string_or_null(f, BUILD_FLAGS);
     fputs(",\"commit\":", f);
@@ -3509,6 +3553,10 @@ static void write_meta(FILE *f)
     fprintf(f, ",\"alignment_policy\":\"%s\",\"seed\":%" PRIu64,
             strstr(BUILD_FLAGS, "mbranches-within-32B-boundaries") ? "jcc-32B" : "undeclared",
             base_seed);
+    fputs(",\"site_stats_version\":1,\"prng\":\"xorshift64-13-7-17/splitmix64-v1\","
+          "\"profile_revision\":1", f);
+    fprintf(f, ",\"t5_min_execs\":%" PRIu64 ",\"t5_point_budget\":%" PRIu64,
+            t5_profiles[profile].min_execs, t5_profiles[profile].budget);
     write_tests_meta(f);
     fprintf(f, ",\"profile\":\"%s\"", profile_names[profile]);
     fprintf(f, ",\"size\":%zu,\"reps\":%u,\"trials\":%d,\"training_runs\":%d,"
@@ -3611,6 +3659,15 @@ static void write_variants(FILE *f)
         else fputs("null", f);
         fputs(",\"params\":", f);
         write_params(f, v);
+        fputs(",\"site_stats\":", f);
+        if (!v->n_sites) fputs("null", f);
+        else {
+            fputc('[', f);
+            for (unsigned site = 0; site < v->n_sites; site++)
+                fprintf(f, "%s{\"ones\":%u,\"period\":%u}", site ? "," : "",
+                        v->site_ones[site], v->site_period[site]);
+            fputc(']', f);
+        }
         fputs("}\n", f);
     }
 }
@@ -3772,9 +3829,10 @@ static void print_usage(const char *prog)
     printf("Usage: %s [options]\n"
            "  -o, --output <file>  write a formatted Markdown report there\n"
            "                       (in addition to the normal console output)\n"
-           "  -n, --trials <N>     measure each variant N times (1–%d), each trial\n"
-           "                       after one untimed training run, and report the\n"
-           "                       median trial (default: 1)\n"
+           "  -n, --trials <N>     N trials per comparison or unpaired row (1–%d)\n"
+           "                       pool rows across comparisons; show median (default: 1)\n"
+           "                       train once before each trial; Test 5 instead trains\n"
+           "                       exact complete-period exposure\n"
            "  -t, --test <N>       run only test N (1–%d); repeat to run several\n"
            "                       (default: tests 1–4; tests 5–6 run only when selected)\n"
            "      --hard           run all tests, including the hard tests 5 and 6\n"
@@ -3937,8 +3995,8 @@ static void print_banner(const char *tests_list)
     if (seed_given)
         printf("  Seed:            %20" PRIu64 "\n", base_seed);
     if (trials > 1)
-        printf("  Trials:          %10d per variant (median shown; each after 1 untimed "
-               "training run, AB/BA order)\n", trials);
+        printf("  Trials:          %10d per comparison or unpaired row (pooled median; AB/BA)\n"
+               "  Training:        1 untimed run per trial; Test 5: exact complete-period exposure\n", trials);
     if (hard_selected)
         printf("  Tests:           %10s (all, with --hard)\n", tests_list);
     else if (tests_selected)
@@ -4007,9 +4065,11 @@ static void write_report_header(FILE *report, const char *tests_list)
     if (BUILD_COMMIT[0])
         fprintf(report, "_Commit: `%s`_\n\n", BUILD_COMMIT);
     if (trials > 1)
-        fprintf(report, "_Median of %d trials per variant; each trial follows one "
-                        "untimed training run, and paired variants alternate AB/BA. "
-                        "Range is the fastest–slowest trial._\n\n", trials);
+        fprintf(report, "_Median over %d trials per comparison or unpaired row; "
+                        "rows in two comparisons pool both sets of trials (Test 2 shuffled "
+                        "and Test 4 branch rows). Each trial follows one untimed training "
+                        "run (Test 5: exact complete-period exposure); paired variants "
+                        "alternate AB/BA. Range is the fastest–slowest trial._\n\n", trials);
     if (hard_selected)
         fprintf(report, "_All tests were run (--hard), including the hard tests 5 and 6._\n\n");
     else if (tests_selected)

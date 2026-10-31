@@ -2,7 +2,29 @@
 
 Repository context: this roadmap continues in `branch-bench-private`, created from `branch-bench` (previously `branch_bench`) for private development. The public `branch-bench` repository remains at version 1.0.0. The release stages below concern continued development here.
 
-Status: proposed implementation plan; no benchmark changes are implemented by this document.
+Status (2026-10-31): historical roadmap with Stages 1–3 shipped in benchmark
+revision 4. Stages 4–5 remain proposed. Current implementation guidance is
+in README.md and AGENTS.md; do not replay historical implementation steps.
+
+The audit follow-up validates every measured checksum, enforces complete
+export/report structure, adds independently reconstructed per-site Test 5
+statistics and an optional final-binary ELF manifest, and corrects protocol
+wording. These are validation/metadata changes; workloads remain revision 4.
+The manifest is required evidence for future Stage 4 layout experiments.
+Runtime addresses under ASLR, placement replication and emitted-code graph
+validation remain Stage 4 work.
+
+The original i5-8350U/Pi pilot exports were kept outside this checkout and
+are still unavailable here. README records the reported profile choices;
+the checked-in example is evidence of format and one standard run. Raw
+multi-machine/multi-seed pilot acceptance is not independently certified.
+Archive those artifacts, or collect replacement hardware evidence, before
+claiming broader acceptance. This cannot be completed from source alone.
+
+PRNG/profile identity and expanded Test 5 budgets now have explicit export
+fields. Richer model-specific PMU configuration and code-validation artifacts
+remain gates for future diagnostic events and generated code. The static
+manifest identifies bytes/layout; it does not certify code generation.
 
 Baseline: commit `0c07d1ae4fd3e02c999050eca5419ba9946fb20f`.
 
@@ -333,34 +355,34 @@ Describe the result as correlation reach for this construction. Neither a sharp 
 
 ### Stage 1 — Measurement foundation
 
-- [ ] Introduce kernel/work descriptors and per-result counter metadata.
-- [ ] Retain all trials and implement balanced pairing with explicit training records.
-- [ ] Add event-capability checks, raw/scheduling metadata, and signed derived differences.
-- [ ] Add deterministic per-test seeds, affinity support, and versioned machine-readable export.
-- [ ] Extend code-generation checks and negative fixtures for the early kernels.
-- [ ] Update perf mocks for partial events, failed reset/enable/disable/read, zero scheduling, multiplexing, incompatible semantics, and unavailable diagnostics.
+- [x] Introduce kernel/work descriptors and per-result counter metadata.
+- [x] Retain all trials and implement balanced pairing with explicit training records.
+- [x] Add event-capability checks, raw/scheduling metadata, and signed derived differences.
+- [x] Add deterministic per-test seeds, affinity support, and versioned machine-readable export.
+- [x] Extend code-generation checks and negative fixtures for the early kernels.
+- [x] Update perf mocks for partial events, failed reset/enable/disable/read, zero scheduling, multiplexing, incompatible semantics, and unavailable diagnostics.
 
 **Gate:** Existing functional checks still pass; invalid counters cannot produce derived metrics; exported trials reproduce reported summaries; pairing and seed generation are deterministic. Benchmark revision changes are explicit.
 
 ### Stage 2 — Tests 1–4
 
-- [ ] Share threshold data preparation and the branch kernel between Tests 1 and 4.
-- [ ] Match Test 2 outcome counts and add the bounded bias/ordering sweep.
-- [ ] Replace Test 3's unmatched indexing kernels and normalize leaf shapes.
-- [ ] Add direct branch/branchless comparisons for both input orders.
-- [ ] Validate controlled kernels under GCC and Clang on x86-64 and AArch64.
-- [ ] Update documentation, CLI/report fixtures, and comparison labels.
+- [x] Share threshold data preparation and the branch kernel between Tests 1 and 4.
+- [x] Match Test 2 outcome counts and add the bounded bias/ordering sweep.
+- [x] Replace Test 3's unmatched indexing kernels and normalize leaf shapes.
+- [x] Add direct branch/branchless comparisons for both input orders.
+- [ ] **Partial acceptance:** controlled kernels and CI checks cover GCC/Clang and x86-64/AArch64; this follow-up does not supply fresh native multi-machine evidence.
+- [x] Update documentation, CLI/report fixtures, and comparison labels.
 
 **Gate:** Independent references, intended branches/calls, equal-work comparisons, and denominator checks pass. Clang acceptance changes from detecting known lost branches to requiring the new validated kernels to preserve them. Different machine-code backends are identified, not assumed numerically interchangeable.
 
 ### Stage 3 — First six-test release
 
-- [ ] Implement bounded Test 5 sweeps, pattern validators, exposure records, and fixed-footprint controls.
-- [ ] Retain de Bruijn controls with accurate learnability labels.
-- [ ] Replace old Test 6 with same-PC loop-exit experiments.
-- [ ] Pilot and freeze standard-profile grids, exposure budgets, and measurement lengths.
-- [ ] Collect real-hardware acceptance evidence and record unresolved limitations.
-- [ ] Publish the version migration notes and a reproducible example report/export.
+- [x] Implement bounded Test 5 sweeps, pattern validators, exposure records, and fixed-footprint controls.
+- [x] Retain de Bruijn controls with accurate learnability labels.
+- [x] Replace old Test 6 with same-PC loop-exit experiments.
+- [x] Pilot and freeze standard-profile grids, exposure budgets, and measurement lengths.
+- [ ] **Partial acceptance:** hardware observations and limitations are documented; archive the missing pilot exports or collect replacement evidence.
+- [x] Publish the version migration notes and a reproducible example report/export.
 
 **Gate:** Every first-release test has a complete measurement contract. No standard output claims physical predictor capacity or pure recovery latency. Test 5 reports unresolved training/cache effects; Test 6 reports its actual loop construction. Hardware-specific conclusions are limited to validated events and machines.
 

@@ -28,6 +28,7 @@ below must change together with branch_bench.c (JSON_SCHEMA,
 BENCH_REVISION, COST_MIN_MISSES_PER_PAIR, T2_ROWS).
 
 Usage: check_export.py EXPORT [--report REPORT.md] [--kernel-counts FILE]
+                       [--code-manifest MANIFEST --binary BINARY]
                        [--same-results OTHER --test N]
                        [--different-results OTHER --test N]
 
@@ -87,35 +88,135 @@ def by_type(records, kind):
     return [r for r in records if r.get("type") == kind]
 
 
+def unique_records(records, kind, key):
+    result = {}
+    for r in by_type(records, kind):
+        identity = key(r)
+        check(identity not in result, f"duplicate {kind} identity {identity}")
+        result[identity] = r
+    return result
+
+
+def expected_t5(profile, backend=None):
+    """Revision 4 grids, independently enumerated from the release contract."""
+    small, large = (1, 4, 16, 64), (256, 512)
+    groups = {
+        "quick": ((small, (8, 32), 256), (large, (16,), 96)),
+        "standard": ((small, (8, 16, 32, 64, 128, 256), 256), (large, (16, 32, 48), 96)),
+        "research": ((small, (8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256), 768),
+                     (large, (16, 32, 48), 96), ((1,), (512, 1024, 4096, 16384, 65536), 65536)),
+    }[profile]
+    exposures = {"quick": (8,), "standard": (512,), "research": (8, 64, 512)}[profile]
+    rows = [(n, l, blocks, e, 0, g) for e in exposures
+            for g, (ns, ls, blocks) in enumerate(groups) for n in ns for l in ls]
+    db = (32, 2048) if profile == "quick" else (32, 64, 128, 256, 512, 1024, 2048)
+    rows += [(1, l, 65536, exposures[-1], family, len(groups))
+             for family, l in [(1, 2), (2, 2)] + [(3, l) for l in db] + [(4, 65536)]]
+    if backend == 'c':
+        rows = [r for r in rows if r[0] == 1] + [r for r in rows if r[0] > 1]
+    return rows
+
+
+def expected_t6(profile):
+    standard = (1, 2, 3, 4, 8, 16, 32, 34, 35, 36, 40, 44, 48, 64, 74, 75, 92, 94, 96, 256)
+    counts = {"quick": (1, 2, 4, 16, 64, 256), "standard": standard,
+              "research": tuple(range(1, 161)) + (192, 256, 384, 512)}[profile]
+    return [(c, 1) for c in counts] + ([(c, 2) for c in standard] if profile == "research" else [])
+
+
 def check_structure(records):
     meta = records[0]
     check(meta.get("type") == "meta", "first record is not meta")
+    unique_records(records, "meta", lambda r: 0)
     check(meta.get("schema") == 2, f"schema {meta.get('schema')}, want 2")
     check(meta.get("revision") == 4, f"revision {meta.get('revision')}, want 4")
     check(meta.get("profile") in PROFILES, f"profile {meta.get('profile')!r}, want one of {PROFILES}")
     check(meta.get("results_ok") is True,
           "meta results_ok is not true: a kernel result differed from its reference")
-    kernels = {k["id"] for k in by_type(records, "kernel")}
-    variants = {(v["test"], v["variant"]): v for v in by_type(records, "variant")}
-    for v in variants.values():
-        skipped = (v.get("params") or {}).get("skipped")   # Test 5: never measured
-        check(v["kernel"] in kernels or (skipped and v["kernel"] is None),
-              f"variant {v['test']}/{v['variant']}: no kernel {v['kernel']}")
-    trials = by_type(records, "trial")
-    check(trials, "export has no trial records")
+    check(type(meta.get("trials")) is int and 1 <= meta["trials"] <= 99, "invalid trial count")
+    selected = meta.get("tests", [])
+    check(selected and len(selected) == len(set(selected)) and set(selected) <= set(TEST_IDS),
+          "invalid selected tests")
+    kernels = unique_records(records, "kernel", lambda r: r["id"])
+    variants = unique_records(records, "variant", lambda r: (r["test"], r["variant"]))
+    tests = unique_records(records, "test", lambda r: r["test"])
+    pairs = unique_records(records, "pair", lambda r: r["pair"])
+    unique_records(records, "trial", lambda r: r["seq"])
+    unique_records(records, "trial", lambda r: (r["test"], r["pair"], r["variant"], r["trial"]))
+    check(set(tests) == set(selected), f"test records {sorted(tests)} differ from selected tests {selected}")
+    for n, t in tests.items():
+        check(t.get("id") == TEST_IDS[n], f"Test {n}: incorrect test id")
+    check(all(r.get("type") in ("meta", "test", "kernel", "variant", "trial", "pair") for r in records),
+          "unknown record type")
+    check(all(v["test"] in selected for v in variants.values()), "variant outside selected tests")
+    wanted_pairs = set()
+    skipped = set()
+    for n in selected:
+        count = {1: 2, 2: 17, 3: 14, 4: 4, 5: len(expected_t5(meta['profile'])),
+                 6: len(expected_t6(meta['profile']))}[n]
+        size_skip = (n == 2 and meta["size"] % 16 != 0) or (n == 3 and meta["size"] % 64 != 0)
+        want = set() if size_skip else set(range(count))
+        got = {v for t, v in variants if t == n}
+        check(got == want, f"Test {n}: variant set {sorted(got)}, expected {sorted(want)}")
+        if size_skip:
+            continue
+        grid5 = expected_t5(meta['profile'], meta['kernel_backend'])
+        members = {1: [(0, 1)], 2: [(3*b+a, 3*b+2) for b in range(5) for a in (0, 1)],
+                   3: [(2*i, 2*i+1) for i in range(7)], 4: [(0, 2), (0, 1), (2, 3)],
+                   5: [(next(i for i, r in enumerate(grid5) if r[4] == 3 and r[1] == 32),
+                        next(i for i, r in enumerate(grid5) if r[4] == 4))], 6: []}[n]
+        wanted_pairs.update((n, a, b) for a, b in members)
+        if n == 5:
+            minimum = 1 << (16 if meta['profile'] == 'quick' else 22)
+            budget = 1 << {'quick': 24, 'standard': 27, 'research': 28}[meta['profile']]
+            for v, expected in enumerate(grid5):
+                row = variants[(5, v)]
+                prm = row.get('params') or {}
+                keys = ('N', 'L', 'blocks', 'exposure', 'family', 'group')
+                check(tuple(prm.get(k) for k in keys) == expected, f"Test 5 variant {v}: incorrect grid cell")
+                sites, period, blocks, exposure, family, _ = expected
+                passes = max((minimum + sites*blocks-1)//(sites*blocks),
+                             (64*period + blocks-1)//blocks) if family == 0 else 64
+                reason = 2 if meta['kernel_backend'] == 'c' and sites > 1 else (
+                    1 if sites * (exposure*period + blocks*passes) > budget else 0)
+                check(prm.get('passes') == passes, f"Test 5 variant {v}: incorrect passes")
+                check(prm.get('reason') == reason and prm.get('skipped') == int(reason != 0),
+                      f"Test 5 variant {v}: incorrect skip state")
+                if reason:
+                    skipped.add((5, v))
+        if n == 6:
+            budget = 1 << (18 if meta['profile'] == 'quick' else 24)
+            for v, (c, body) in enumerate(expected_t6(meta['profile'])):
+                prm = variants[(6, v)].get('params') or {}
+                check((prm.get('C'), prm.get('body'), prm.get('loops')) == (c, body, budget//c),
+                      f"Test 6 variant {v}: incorrect grid cell")
+    comparisons = [(p['test'], p['a'], p['b']) for p in pairs.values()]
+    check(len(comparisons) == len(set(comparisons)) and set(comparisons) == wanted_pairs,
+          "pair comparisons differ from expected comparisons")
+    expected_streams = {}
+    for p in pairs.values():
+        for v in (p['a'], p['b']):
+            expected_streams[(p['test'], p['pair'], v)] = set(range(meta['trials']))
+    for key, v in variants.items():
+        if key in skipped:
+            check(v['kernel'] is None and v['work'] == 0 and v['pass_items'] is None and
+                  v['input_hash'] is None, f"skipped variant {key} has work, kernel or input")
+            continue
+        check(v['kernel'] in kernels, f"variant {key}: no kernel {v['kernel']}")
+        if not any(t == key[0] and variant == key[1] for t, _, variant in expected_streams):
+            expected_streams[(key[0], None, key[1])] = set(range(meta['trials']))
+    observed = {}
+    trials = by_type(records, 'trial')
+    check(trials, 'export has no trial records')
     for t in trials:
-        check((t["test"], t["variant"]) in variants,
-              f"trial seq {t['seq']}: no variant {t['test']}/{t['variant']}")
-    tests = {t["test"]: t for t in by_type(records, "test")}
-    for n in sorted({t["test"] for t in trials}):
-        check(n in tests, f"no test record for Test {n}")
-        check(tests[n].get("id") == TEST_IDS[n],
-              f"Test {n}: id {tests[n].get('id')!r}, want {TEST_IDS[n]!r}")
-    used = {t["pair"] for t in trials if t["pair"] is not None}
-    recorded = {p["pair"] for p in by_type(records, "pair")}
-    check(used == recorded, f"trial pairs {sorted(used)} differ from pair records {sorted(recorded)}")
-    ok("structure: meta first, schema 2, revision 4, test records, every trial has a variant and kernel, "
-       "every pair has a record")
+        stream = (t['test'], t['pair'], t['variant'])
+        check(stream in expected_streams, f"trial seq {t['seq']}: unexpected stream or pair member {stream}")
+        observed.setdefault(stream, set()).add(t['trial'])
+    check(set(observed) == set(expected_streams), 'missing measurement streams')
+    for stream, indices in expected_streams.items():
+        check(observed[stream] == indices, f"stream {stream}: trial indices {sorted(observed[stream])}, expected {sorted(indices)}")
+    check(sorted(t['seq'] for t in trials) == list(range(len(trials))), 'trial sequence is not contiguous')
+    ok('structure: unique records, selected tests, complete grids, comparisons and trial streams')
     return variants
 
 
@@ -123,8 +224,14 @@ def check_trials(records):
     """Valid trials: scaled counts follow raw counts and scheduling times;
     other trials have no counts at all."""
     n = 0
+    results = {}
     for t in by_type(records, "trial"):
         where = f"trial seq {t['seq']}"
+        key = (t["test"], t["variant"])
+        result = int(t["result"])
+        check(key not in results or results[key] == result,
+              f"{where}: inconsistent result for variant {key}")
+        results[key] = result
         if t["perf_status"] != "ok":
             check(all(v is None for v in t["counts"].values()) and
                   all(v is None for v in t["raw_counts"].values()),
@@ -279,6 +386,7 @@ def report_sections(path):
                 words = line.split()
                 if len(words) > 2 and words[1] == "Test" and words[2].isdigit():
                     current = int(words[2])
+                    check(current not in sections, f"duplicate Test {current} section")
                     sections[current] = []
             if current is not None:
                 sections[current].append(line)
@@ -295,15 +403,24 @@ def cells(line):
     return [c.strip() for c in line.strip().strip("|").split("|")]
 
 
-def table_row(section, label):
-    """The header cells and the row cells for label, or (None, None)."""
+def variant_table(section, column):
+    """All rows of tables with the requested Variant header column."""
     header = None
+    rows = []
     for line in section.splitlines():
-        if line.startswith("| Variant |"):
+        if line.startswith('| Variant |'):
             header = cells(line)
-        elif line.startswith(f"| {label} |"):
-            return header, cells(line)
-    return None, None
+        elif not line.startswith('|'):
+            header = None
+        elif header and column in header and not line.startswith('|---'):
+            rows.append((header, cells(line)))
+    return rows
+
+
+def table_row(section, label, column="Time (ms)"):
+    found = [(header, row) for header, row in variant_table(section, column) if row[0] == label]
+    check(len(found) <= 1, f"duplicate table row {label!r}")
+    return found[0] if found else (None, None)
 
 
 def miss_rate_valid(meta, counts):
@@ -367,6 +484,7 @@ def check_loop_params(variants):
 
 def curve_table(section):
     """The loop-exit curve's table lines (header first), or []."""
+    check(section.count(LOOP_CURVE) <= 1, "duplicate loop-exit curve")
     if LOOP_CURVE not in section:
         return []
     lines = []
@@ -394,7 +512,7 @@ def check_loop_curve(records, variants, sections):
         prm = v["params"]
         mine = [t for t in trials if t["test"] == 6 and t["variant"] == variant]
         med = representative(mine)[0]
-        header, row = table_row(curve, v["label"])
+        header, row = table_row(curve, v["label"], "Cycles/iter")
         check(row is not None, f"{where}: no curve row")
         col = dict(zip(header, row))
         cycles, misses = med["counts"]["cycles"], med["counts"]["misses"]
@@ -450,6 +568,78 @@ def check_t5_params(variants):
         ok(f"Test 5: {len(rows)} rows have consistent cell parameters and footprints")
 
 
+MASK64 = (1 << 64) - 1
+
+
+def splitmix64(x):
+    x = (x + 0x9e3779b97f4a7c15) & MASK64
+    x = ((x ^ (x >> 30)) * 0xbf58476d1ce4e5b9) & MASK64
+    x = ((x ^ (x >> 27)) * 0x94d049bb133111eb) & MASK64
+    return x ^ (x >> 31)
+
+
+def stream_rng(seed, config, site):
+    state = splitmix64(splitmix64(splitmix64(seed ^ splitmix64(5)) ^ config) ^ site)
+    state = state or 0xdeadbeefcafe1234
+    while True:
+        state ^= (state << 13) & MASK64
+        state ^= state >> 7
+        state ^= (state << 17) & MASK64
+        yield state
+
+
+def reconstructed_stats(seed, prm):
+    """Independent reconstruction of first-period statistics, in site order."""
+    n, length, family = prm['N'], prm['L'], prm['family']
+    result = []
+    for site in range(n):
+        if family == 0:
+            rng = stream_rng(seed, (n << 20) | length, site)
+            word = ''.join(f'{next(rng):064b}' for _ in range((length+63)//64))[:length]
+        elif family == 4:
+            rng = stream_rng(seed, 0x7fffffff, site)
+            word = list('1' * (length//2) + '0' * (length//2))
+            for i in range(length-1, 0, -1):
+                bound = i+1
+                reject = ((1 << 64) - bound) % bound
+                draw = next(rng)
+                while draw < reject:
+                    draw = next(rng)
+                j = draw % bound
+                word[i], word[j] = word[j], word[i]
+            word = ''.join(word)
+        elif family == 3:
+            # Every de Bruijn word has exactly half ones and full period.
+            result.append({'ones': length//2, 'period': length})
+            continue
+        else:
+            word = '0' * length if family == 1 else '01' * (length//2)
+        period = next(p for p in range(1, length+1) if length % p == 0 and
+                      word == word[:p] * (length//p))
+        result.append({'ones': word.count('1'), 'period': period})
+    return result
+
+
+def check_site_stats(records, variants):
+    version = records[0].get('site_stats_version')
+    if version is None:     # Historical schema-2 exports precede this addition.
+        return
+    check(version == 1, f'unsupported site_stats_version {version}')
+    for key, v in variants.items():
+        stats = v.get('site_stats')
+        prm = v.get('params') or {}
+        if key[0] != 5 or prm.get('skipped'):
+            check(stats is None, f'variant {key}: unexpected site statistics')
+            continue
+        want = reconstructed_stats(records[0]['seed'], prm)
+        check(stats == want, f'variant {key}: site statistics differ from reconstructed streams')
+        ones = sum(s['ones'] for s in want) * (prm['blocks']//prm['L'])
+        short = sum(s['period'] < prm['L'] for s in want)
+        check(prm['ones'] == ones and prm['short_period'] == short,
+              f'variant {key}: aggregate statistics differ from site statistics')
+    ok('per-site bias and fundamental periods match independently reconstructed streams')
+
+
 def check_exposure(records, variants):
     """Replays Test 5's training and timed calls in run order: each trial's
     exposure_before is its kernel's per-site executions before the timed
@@ -482,6 +672,7 @@ def t5_matrices(section):
             blocks = int(inner.split(",")[0].split()[1])
             e = int(inner.split("E=")[1])
             key = (what, blocks, e)
+            check(key not in tables, f"duplicate matrix {key}")
             tables[key] = []
         elif key and line.startswith("|"):
             tables[key].append(line)
@@ -553,7 +744,7 @@ def check_threshold_note(variants, sections, test):
           f"Test {test}: rows differ in cond_true or pass_items")
     c, n = rows[0]["cond_true"], rows[0]["pass_items"]
     want = f"_Elements > 128: {c} of {n} per pass ({100.0 * c / n:.1f}%)._"
-    check(want in sections.get(test, ""), f"Test {test}: report lacks {want!r}")
+    check(sections.get(test, "").count(want) == 1, f"Test {test}: report must show {want!r} once")
     return 1
 
 
@@ -561,6 +752,29 @@ def check_report(records, variants, path):
     sections = report_sections(path)
     trials = by_type(records, "trial")
     several = records[0]["trials"] > 1
+    check(set(sections) == set(records[0]['tests']), 'report sections differ from selected tests')
+    rate_lines = [line for section in sections.values() for line in section.splitlines()
+                  if line.startswith('**Effective user-cycle rate during measurements:**')]
+    rate = records[0].get('effective_user_cycle_ghz')
+    expected_rate = [f'**Effective user-cycle rate during measurements:** {rate:.2f} GHz'] if rate else []
+    check(rate_lines == expected_rate, 'effective user-cycle rate summary differs (missing, unexpected or duplicate summary)')
+    for test, section in sections.items():
+        expected = [v['label'] for (t, _), v in variants.items() if t == test and
+                    not (v.get('params') or {}).get('skipped')]
+        actual = [row[0] for _, row in variant_table(section, 'Time (ms)')]
+        check(sorted(actual) == sorted(expected), f'Test {test}: report row labels differ from variants (missing or duplicate table row)')
+        summaries = []
+        for p in by_type(records, 'pair'):
+            if p['test'] != test:
+                continue
+            if p['ratio_label'] and p['slowdown'] is not None:
+                summaries.append(f"**{p['ratio_label']}:** {p['slowdown']:.2f}×")
+            if p['cost_shown']:
+                summaries.append(cost_line(p))
+        actual = [line for line in section.splitlines() if line.startswith('**') and
+                  ' per data branch (blocks ' not in line and line != LOOP_CURVE and
+                  not line.startswith('**Effective user-cycle rate during measurements:**')]
+        check(sorted(actual) == sorted(summaries), f'Test {test}: summary lines differ (missing, unexpected or duplicate summary)')
     rows = 0
     for (test, variant), v in variants.items():
         mine = [t for t in trials if t["test"] == test and t["variant"] == variant]
@@ -636,6 +850,27 @@ def check_kernel_counts(records, path):
     ok(f"{n} kernel descriptors match the binary")
 
 
+def check_code_manifest(records, path, binary):
+    # Imported only for this optional ELF check, keeping ordinary exports
+    # usable on POSIX hosts without binutils.
+    sys.dont_write_bytecode = True
+    from code_manifest import build_manifest, sha256
+    from pathlib import Path
+    import subprocess
+    import struct
+    try:
+        encoded = Path(path).read_bytes()
+        manifest = json.loads(encoded)
+        check(records[0].get('code_manifest_sha256') == sha256(encoded),
+              'code manifest hash differs from run metadata')
+        check(records[0].get('binary_sha256') == manifest.get('binary_sha256'),
+              'binary hash differs from run metadata')
+        check(manifest == build_manifest(binary), 'code manifest differs from final binary')
+    except (OSError, ValueError, struct.error, subprocess.CalledProcessError) as error:
+        raise Failure(f'code manifest: {error}') from error
+    ok('code manifest matches the run and final binary, including symbol extents and hashes')
+
+
 def results(records, test):
     """A test's trial results and its variants' input hashes."""
     trials = [t for t in by_type(records, "trial") if t["test"] == test]
@@ -650,11 +885,14 @@ def main():
     ap.add_argument("export")
     ap.add_argument("--report")
     ap.add_argument("--kernel-counts")
+    ap.add_argument("--code-manifest")
+    ap.add_argument("--binary")
     ap.add_argument("--same-results")
     ap.add_argument("--different-results")
     ap.add_argument("--test", type=int)
     args = ap.parse_args()
     try:
+        check(bool(args.code_manifest) == bool(args.binary), '--code-manifest and --binary are required together')
         records = load(args.export)
         variants = check_structure(records)
         check_trials(records)
@@ -663,9 +901,12 @@ def main():
         check_bias(variants)
         check_loop_params(variants)
         check_t5_params(variants)
+        check_site_stats(records, variants)
         check_exposure(records, variants)
         if args.report:
             check_report(records, variants, args.report)
+        if args.code_manifest:
+            check_code_manifest(records, args.code_manifest, args.binary)
         if args.kernel_counts:
             check_kernel_counts(records, args.kernel_counts)
         for other, same in ((args.same_results, True), (args.different_results, False)):

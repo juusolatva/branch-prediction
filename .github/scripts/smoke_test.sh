@@ -113,8 +113,10 @@ if grep -q '^### Test [56] ' "$dir/report.md"; then
     echo "FAIL default report.md contains an opt-in test"; fail=1
 fi
 # ... and describe the training and pairing protocol when trials > 1.
-grep -q '^_Median of 3 trials per variant; each trial follows one untimed training run' "$dir/report.md" ||
+grep -q '^_Median over 3 trials per comparison or unpaired row; rows in two comparisons pool both sets of trials' "$dir/report.md" ||
     { echo "FAIL report.md lacks the trial protocol line"; fail=1; }
+grep -q 'Test 5: exact complete-period exposure' "$dir/report.md" ||
+    { echo "FAIL report.md lacks the Test 5 preparation exception"; fail=1; }
 # ... and say nothing about affinity unless --cpu was given.
 if grep -q 'CPU affinity\|Pinned to' "$dir/report.md"; then echo "FAIL default report mentions affinity"; fail=1; fi
 # ... and record the compiler that built it.
@@ -124,6 +126,9 @@ grep -q '^| Array size | Repetitions | Perf counters | Compiler |$' "$dir/report
 # --json: every trial and summary as JSON Lines; check_export.py rebuilds
 # the summaries from the trials and compares them with the report.
 check_export=$(dirname "$0")/check_export.py
+if ! python3 "$(dirname "$0")/check_export_test.py" >"$dir/integrity.out" 2>&1; then
+    echo "FAIL export integrity regressions"; cat "$dir/integrity.out"; fail=1
+fi
 export_ok() {
     if ! python3 "$check_export" "$@" >"$dir/check.out" 2>&1; then
         echo "FAIL check_export.py $*"; cat "$dir/check.out"; fail=1

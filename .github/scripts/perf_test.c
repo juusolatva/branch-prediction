@@ -445,6 +445,34 @@ static void json_escaping(void)
     puts("ok   JSON string escaping and same-file detection");
 }
 
+/* Provenance metadata accepts only canonical SHA-256 strings, regardless
+ * of the caller's environment. Exercise both numeric digit classes. */
+static void digest_environment(void)
+{
+    static const char digest[] = "0123456789abcdef0123456789abcdef"
+                                 "0123456789abcdef0123456789abcdef";
+    static const char invalid[] = "g123456789abcdef0123456789abcdef"
+                                  "0123456789abcdef0123456789abcdef";
+    const char *values[] = { NULL, "abc", invalid, digest };
+    for (unsigned i = 0; i < sizeof values / sizeof values[0]; i++) {
+        if (values[i]) assert(setenv("BRANCH_BENCH_TEST_DIGEST", values[i], 1) == 0);
+        else assert(unsetenv("BRANCH_BENCH_TEST_DIGEST") == 0);
+        FILE *f = tmpfile();
+        assert(f);
+        json_digest_env(f, "BRANCH_BENCH_TEST_DIGEST");
+        rewind(f);
+        char out[80] = {0};
+        assert(fread(out, 1, sizeof out - 1, f) > 0);
+        assert(fclose(f) == 0);
+        if (i == 3) {
+            assert(out[0] == '"' && out[65] == '"' && out[66] == '\0');
+            assert(strncmp(out + 1, digest, 64) == 0);
+        } else assert(strcmp(out, "null") == 0);
+    }
+    assert(unsetenv("BRANCH_BENCH_TEST_DIGEST") == 0);
+    puts("ok   provenance digests reject missing, short and nonhex environment values");
+}
+
 static void seeds(void)
 {
     const u64 saved = base_seed;
@@ -753,6 +781,17 @@ static void t5_inputs(void)
 {
     T5Stats st;
     u8 *data;
+    const T5Cell known = { 4, 8, 16, T5_RANDOM_WORDS };
+    u8 known_data[64];
+    for (unsigned b = 0; b < 16; b++)
+        for (unsigned site = 0; site < 4; site++)
+            known_data[b * 4 + site] = site ? (u8)((b >> (site - 1)) & 1u) : 0;
+    assert(t5_validate(&known, known_data, &st));
+    assert(st.site_ones[0] == 0 && st.site_period[0] == 1);
+    for (unsigned site = 1; site < 4; site++) {
+        assert(st.site_ones[site] == 4);
+        assert(st.site_period[site] == 1u << site);
+    }
     const T5Cell words = { 4, 8, 256, T5_RANDOM_WORDS };
     assert(t5_check(&words, &data, &st) == 1);
     assert(st.ones == count_ones(data, 256 * 4));
@@ -853,6 +892,29 @@ static void t5_skips(void)
     puts("ok   Test 5 skips: backend and budget reasons, profile grids fit");
 }
 
+/* A wrong fastest observation must invalidate a run even when the median
+ * and a second comparison's observations are correct. */
+static void every_checksum(void)
+{
+    begin_test(1);
+    reserve_trials(2);
+    Result r = {0};
+    for (int k = 0; k < 3; k++) {
+        r.result = k == 0 ? 43 : 42;
+        r.time_ms = k;
+        log_trial(0, 0, k, "fixture", &r);
+    }
+    r.result = 42;
+    for (int k = 0; k < 3; k++) log_trial(0, 1, k, "fixture", &r);
+    assert(representative(1, 0).result == 42);
+    sanity_failed = 0;
+    check_results(0, "nonmedian regression", 42);
+    assert(sanity_failed);
+    sanity_failed = 0;
+    trial_log_len = 0;
+    puts("ok   nonmedian checksum across pooled comparisons invalidates the run");
+}
+
 int main(void)
 {
     perf_leader = 42;
@@ -887,6 +949,7 @@ int main(void)
     pair_schedule();
     paired_cost();
     json_escaping();
+    digest_environment();
     kernels();
     threshold_inputs();
     bias_inputs();
@@ -898,5 +961,6 @@ int main(void)
     t5_inputs();
     t5_training();
     t5_skips();
+    every_checksum();
     return 0;
 }

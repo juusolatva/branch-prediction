@@ -1,5 +1,41 @@
 # Repository audit — implementation, documentation, and roadmap
 
+## Follow-up status — 2026-10-31
+
+This is a historical review of `1b4b4a1`. The evidence, line numbers,
+validation tables and reproduction scripts below describe that checkout;
+they are not claims about the current implementation. Original temporary
+artifacts are not durable repository evidence.
+
+The audit-fix branch addresses the code findings with separate commits:
+
+| Finding | Resolution |
+| --- | --- |
+| Nonmedian checksum validation | Every logged observation is checked against its independent reference before its row/comparisons are published; the checker also rejects inconsistent repeated results. |
+| Export completeness | Unique identities, complete selected-test grids, exact comparisons and full trial-index sets are required. Legitimate size and backend skips remain supported. |
+| Duplicate visible report values | Duplicate sections, matrix keys, rows, curve headings and comparison summaries are rejected. |
+| Code footprint and placement | Optional final-binary ELF64 manifest captures extents, static placement and hashes; export metadata binds the run to it. ASLR runtime PCs and layout replication remain outside this static evidence. |
+| Per-site statistics | Test 5 exports each site's ones/L bias and actual period; the checker independently reconstructs statistics from the seed. |
+| Protocol wording | Help/banner/report identify per-comparison counts, pooling and Test 5's period-based preparation. |
+| Documentation | Source comments and result contribution guidance are corrected; roadmap and stage plans distinguish delivered code, historical steps and open acceptance gates. |
+
+Raw historical pilot exports remain unavailable in this checkout. Fresh
+multi-machine acceptance, runtime placement replication and future emitter
+validation are still open gates, rather than fixed or newly certified by
+this follow-up. See README.md for manifest/statistics usage and plan.md for
+remaining work. Original false-acceptance scripts below now fail as intended.
+
+Follow-up verification: strict GCC assembly/C-backend and non-Linux-path
+builds; native GCC/Clang kernel checks; JCC checks; unchanged kernel
+instruction sequences apart from relocated addresses; full smoke suites
+with native and fake counters (including 99 trials); both perf regression
+backends; export/report corruption regressions; real-binary manifest
+round trips and mutations; Clang analyzer and ASan/UBSan quick all-tests
+runs; and the research Tests 5–6 grid all pass. Sanitizers used
+`detect_leaks=0`; no new native ARM or multi-machine acceptance is claimed.
+Builds and logs are under `/tmp/audit-fixes`, not durable release evidence.
+
+
 Date: 2026-10-29. Reviewed checkout: `1b4b4a1753f937288414b1e3fa52422df7009848` (benchmark revision 4, export schema 2).
 
 The implementation passes the exercised functional and code-generation checks, but its validation can certify incomplete or inconsistent measurements. Fix the three validation findings below before relying on a checker pass as a complete integrity check. Two measurement-metadata requirements remain partial. Documentation and plan status also need reconciliation before the next implementation stage.
