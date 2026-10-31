@@ -3,14 +3,14 @@
  *
  * Tests that contrast predictable vs unpredictable branching to measure the
  * real CPU cost of branch misprediction.  Tests 1-4 run by default; tests
- * 5-6 probe longer-range behaviour and run only with -t or --hard:
+ * 5-6 probe pattern learning and loop exits, selected with -t or --hard:
  *
  *  Test 1 — Threshold Sum       sorted vs shuffled array              (classic direct-branch demo)
  *  Test 2 — Bias and Ordering  5 biases × periodic/clustered/shuffled (bias vs sequence structure)
  *  Test 3 — Indirect Dispatch   cyclic vs shuffled, 1–64 targets       (indirect branch predictor)
  *  Test 4 — Branch vs Branchless sorted/shuffled × branch/arithmetic (branchless per order)
- *  Test 5 — Pattern Learnability de Bruijn periods 32..2048 vs random (pattern length, opt-in)
- *  Test 6 — Correlation Distance B copies A after d fillers vs random (correlation reach, opt-in)
+ *  Test 5 — Pattern Learnability N sites × L-bit streams, controls   (pattern learning, opt-in)
+ *  Test 6 — Loop Exits           counted inner loops, same branch    (loop exits, opt-in)
  *
  * On Linux, hardware counters are read via perf_event_open(2) when the kernel
  * allows it (in a VM only if the hypervisor exposes a virtual PMU, which
@@ -24,13 +24,13 @@
  *
  * Note: -fno-tree-vectorize prevents SIMD rewriting that would bypass branches.
  *       -fno-if-conversion keeps if-else as actual branch instructions (not CMOV)
- *       in the C kernels with a data branch (Test 6, and the C fallback of
- *       Tests 1, 2, 4 and 5 on architectures without the asm kernels).
+ *       in the C fallback of Tests 1, 2, 4 and 5 on architectures without
+ *       the asm kernels.
  *       Test 4's branchless variant uses arithmetic masks — unaffected by these flags.
  *       clang rejects -fno-if-conversion and has no equivalent; it builds with
  *       -fno-vectorize -fno-slp-vectorize instead.  The asm kernels keep their
- *       branches, but clang (18-22) makes Test 6's C kernel branchless, so its
- *       clang timings don't show the misprediction cost.
+ *       data branches and Test 6's counted loops independently of these flags.
+ *       Validate every compiler/backend with the code-generation checks.
  *
  * Run:
  *   ./branch_bench
@@ -64,8 +64,8 @@
 #endif
 
 /* ── Tuneable parameters ─────────────────────────────────────────────────── */
-#define DEFAULT_SIZE  (1u << 22)   /* 4 194 304 elements (tests 1/2/4/5/6) or calls (test 3) */
-#define DEFAULT_REPS  64           /* passes (tests 1/2/4/5); test 6 budget  */
+#define DEFAULT_SIZE  (1u << 22)   /* 4 194 304 elements (tests 1/2/4) or calls (test 3) */
+#define DEFAULT_REPS  64           /* passes (tests 1/2/4); tests 5/6 use profiles  */
 #define THRESHOLD     128          /* byte comparison threshold               */
 #define NUM_FUNCS     64           /* leaf targets, largest count (test 3)    */
 #define T5_MAX_SITES 512            /* largest fixed pattern kernel */
@@ -84,7 +84,7 @@
 #define T2_BIASES      5
 #define T2_PERIOD      16
 
-/* Test 5: de Bruijn pattern orders k (periods 2^k) and the random reference */
+/* Test 5: de Bruijn control orders k (periods 2^k) */
 #define DB_MIN_ORDER   5
 #define DB_MAX_ORDER   11
 #define DB_MAX_PERIOD  (1u << DB_MAX_ORDER)
@@ -537,12 +537,11 @@ static int trial_count(void)
     return trials;
 }
 
-/* Work done per trial, for the misses-per-item column: elements processed
- * (tests 1/2/4/5, all passes), indirect calls made (test 3) or blocks run
- * (test 6, all passes). */
+/* Work per trial: elements (Tests 1/2/4, all passes), indirect calls
+ * (Test 3), data-branch executions (Test 5), or completed loops (Test 6). */
 typedef struct {
     u64         count;
-    const char *unit;      /* "elem", "call" or "block" */
+    const char *unit;      /* "elem", "call", "branch" or "loop" */
 } Work;
 
 /* ─────────────────────────────────────────────────────────────────────────
@@ -2140,14 +2139,13 @@ static void run_test4(FILE *report)
 
 /* ═══════════════════════════════════════════════════════════════════════════
  *
- *  TEST 5 — Pattern Learnability: de Bruijn patterns vs random  (opt-in)
+ *  TEST 5 — Pattern Learnability Matrix (opt-in)
  *
- *  Runs Test 2's count_decisions() kernel on repeating binary de Bruijn
- *  sequences of orders k = 5..11 (periods 32..2048, half ones), tiled over
- *  the array, and on random 50% ones.  Every k-bit window of a period is
- *  distinct, so k previous outcomes identify the position.  The results show
- *  how well this kernel's data branch learns each period; they do not
- *  measure a predictor's capacity or history length.
+ *  Fixed pattern_sites_N kernels execute N static data branches per block,
+ *  each on its own L-bit stream. Profiles control footprints, complete-period
+ *  training exposure and measured work. Random-word cells form the matrix;
+ *  constant, alternating, de Bruijn and balanced-random streams are controls.
+ *  Results describe these kernels, not predictor capacity or history length.
  *
  * ═══════════════════════════════════════════════════════════════════════════ */
 

@@ -287,4 +287,3 @@ One counted inner loop, same branch address for every trip count C; work is repo
 _Construction: one inner loop branch (dec/jnz; subs/b.ne on AArch64) serves every count, taken C−1 times and not taken once per loop; misses per loop include the outer loop branch and the call. Loop-count limits seen here describe this kernel on this machine, not a predictor's capacity._
 
 **Effective user-cycle rate during measurements:** 3.39 GHz
-

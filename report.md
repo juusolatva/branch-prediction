@@ -1,5 +1,33 @@
 # Repository review after version 1.1.0
 
+## Follow-up status — 2026-10-31
+
+This is a historical review of `1b4b4a1`. The evidence, line numbers,
+validation tables and reproduction scripts below describe that checkout;
+they are not claims about the current implementation. Original temporary
+artifacts are not durable repository evidence.
+
+The audit-fix branch addresses the code findings with separate commits:
+
+| Finding | Resolution |
+| --- | --- |
+| Nonmedian checksum validation | Every logged observation is checked against its independent reference before its row/comparisons are published; the checker also rejects inconsistent repeated results. |
+| Export completeness | Unique identities, complete selected-test grids, exact comparisons and full trial-index sets are required. Legitimate size and backend skips remain supported. |
+| Duplicate visible report values | Duplicate sections, matrix keys, rows, curve headings and comparison summaries are rejected. |
+| Code footprint and placement | Optional final-binary ELF64 manifest captures extents, static placement and hashes; export metadata binds the run to it. ASLR runtime PCs and layout replication remain outside this static evidence. |
+| Per-site statistics | Test 5 exports each site's ones/L bias and actual period; the checker independently reconstructs statistics from the seed. |
+| Protocol wording | Help/banner/report identify per-comparison counts, pooling and Test 5's period-based preparation. |
+| Documentation | Source comments and result contribution guidance are corrected; roadmap and stage plans distinguish delivered code, historical steps and open acceptance gates. |
+
+Raw historical pilot exports remain unavailable in this checkout. Fresh
+multi-machine acceptance, runtime placement replication and future emitter
+validation are still open gates, rather than fixed or newly certified by
+this follow-up. See README.md for manifest/statistics usage and plan.md for
+remaining work. Original false-acceptance scripts below now fail as intended.
+
+See audit.md’s follow-up verification for checks rerun against the fixes.
+
+
 Review date: 2026-10-29.
 
 Reviewed changes after `d2224921a52f736cb4599a6a02c5a14fe9da32d3`, through `1b4b4a1753f937288414b1e3fa52422df7009848` (`HEAD` at review time). The baseline is an ancestor of HEAD, so `git diff d222492...HEAD` covers the requested range: 31 commits, 24 changed files, 6,920 insertions and 1,185 deletions. The checkout was clean before the review.
@@ -16,7 +44,7 @@ I found three validation gaps and two partially implemented specification requir
 
 ### 1. [P2] Duplicate trials are silently discarded during pair reconstruction
 
-Location: [.github/scripts/check_export.py:155](/home/excali/github/branch-bench/.github/scripts/check_export.py:155), with missing structural checks at [.github/scripts/check_export.py:104](/home/excali/github/branch-bench/.github/scripts/check_export.py:104).
+Location: [.github/scripts/check_export.py:155](.github/scripts/check_export.py), with missing structural checks at [.github/scripts/check_export.py:104](.github/scripts/check_export.py).
 
 `rebuild_pair()` builds dictionaries keyed by each side's trial index. If an export contains duplicate trial records, later records overwrite earlier ones. `check_structure()` checks that trials refer to registered variants, but does not reject duplicate sequence numbers or duplicate measurement identities. It also does not establish complete trial-index sets against the declared trial count.
 
@@ -35,7 +63,7 @@ python3 .github/scripts/check_export.py /tmp/standards-duplicated-trials.jsonl \
 
 ### 2. [P2] A repeated Test 5 matrix can hide incorrect report values
 
-Location: [.github/scripts/check_export.py:484](/home/excali/github/branch-bench/.github/scripts/check_export.py:484).
+Location: [.github/scripts/check_export.py:484](.github/scripts/check_export.py).
 
 `t5_matrices()` identifies a matrix by counter, block count and exposure. When the same heading occurs again, `tables[key] = []` discards the earlier table. The later exact-coverage checks therefore see only the final occurrence.
 
@@ -58,7 +86,7 @@ No additional consequential style or code-smell findings were identified. The do
 
 ### 1. [P2, partial requirement] Test 5 does not retain per-stream bias and period statistics
 
-Location: [branch_bench.c:2340](/home/excali/github/branch-bench/branch_bench.c:2340) and [branch_bench.c:2610](/home/excali/github/branch-bench/branch_bench.c:2610).
+Location: [branch_bench.c:2340](branch_bench.c) and [branch_bench.c:2610](branch_bench.c).
 
 `plan.md:231` requires: “Record each stream's bias, fundamental period, and duplicate-pattern statistics.”
 
@@ -68,7 +96,7 @@ The validator calculates each stream's ones and fundamental period, but retains 
 
 ### 2. [P2, partial requirement] Actual kernel code footprints are not recorded
 
-Location: [branch_bench.c:3270](/home/excali/github/branch-bench/branch_bench.c:3270) and [branch_bench.c:3530](/home/excali/github/branch-bench/branch_bench.c:3530).
+Location: [branch_bench.c:3270](branch_bench.c) and [branch_bench.c:3530](branch_bench.c).
 
 `plan.md:237` requires: “Record data and code footprints.” The shared descriptor requirement also calls for entry and code extent.
 
@@ -80,7 +108,7 @@ Compiler choices and assembler padding can change the size of the larger Test 5 
 
 ### 3. [P2] A wrong nonmedian checksum can be exported with `results_ok:true`
 
-Location: [branch_bench.c:1461](/home/excali/github/branch-bench/branch_bench.c:1461), with aggregation of all paired observations at [branch_bench.c:868](/home/excali/github/branch-bench/branch_bench.c:868). The export checker trusts the success flag at [.github/scripts/check_export.py:96](/home/excali/github/branch-bench/.github/scripts/check_export.py:96).
+Location: [branch_bench.c:1461](branch_bench.c), with aggregation of all paired observations at [branch_bench.c:868](branch_bench.c). The export checker trusts the success flag at [.github/scripts/check_export.py:96](.github/scripts/check_export.py).
 
 `MEASURE_PAIR` returns representative trials, and the test checks only those representative results against the independent reference. The other measured checksums remain in the log without equivalent reference checks. Pair summaries nevertheless consume all paired trials. Similar representative-only checks occur in the other test measurement paths.
 

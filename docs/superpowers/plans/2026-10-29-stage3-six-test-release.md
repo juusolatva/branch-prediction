@@ -1,6 +1,20 @@
 # Stage 3: First Six-Test Release Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+**Historical implementation record (status reviewed 2026-10-31).** The stage
+shipped in benchmark revision 4. The unchecked task boxes below preserve the
+original planning record; they are not the current backlog. Follow README.md
+and AGENTS.md for current behavior. The master plan's status and acceptance
+gates distinguish delivered code from missing hardware evidence.
+
+Later changes supersede representative-only checks, aggregate-only Test 5
+statistics and the absence of actual code extents: all measured observations
+are checked, per-site statistics are exported, and an optional final-binary
+manifest records static placement and footprints. Schema 2/revision 4 remain
+current; older Test 6 correlation instructions and prior schema/revision
+values in these plans are historical. Tests 7–10 remain deferred.
+
+
+> **Historical workflow instruction (inactive):** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Replace Test 5 with the bounded pattern-learnability matrix and Test 6 with same-PC loop exits. Add run profiles. Pilot and freeze the standard profile on hardware, and ship benchmark revision 4 with migration notes and an example report and export.
 

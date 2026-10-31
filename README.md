@@ -327,7 +327,9 @@ Test 3 labels). Suffixes such as `(WSL2)` in headings, and clocks where
 Linux reports none, were added by hand.
 
 Keep revision 4 runs in a clearly labelled subsection, separate from the
-historical revision 1 data. For all six tests use
+historical revision 1 data. When adding the first newer entry, update the
+RESULTS.md opening notice so “all entries” no longer describes revision 1.
+For all six tests use
 `./run.sh --hard -n 6 -o hard.md` and give that run its own subsection;
 its final effective user-cycle rate covers all six tests.
 
