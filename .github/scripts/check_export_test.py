@@ -4,6 +4,7 @@ import copy
 import importlib.util
 from pathlib import Path
 import unittest
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('checker', Path(__file__).with_name('check_export.py'))
@@ -64,6 +65,38 @@ class IntegrityTests(unittest.TestCase):
         row['params']['skipped'] = 1
         row['params']['reason'] = 2
         self.reject_structure(self.records, 'skip')
+
+    def reject_report(self, text, message):
+        variants = {(v['test'], v['variant']): v for v in self.records if v['type'] == 'variant'}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'report.md'
+            path.write_text(text)
+            with self.assertRaisesRegex(checker.Failure, message):
+                checker.check_report(self.records, variants, path)
+
+    def test_duplicate_matrix_after_corruption(self):
+        text = (ROOT / 'examples/i5-8350U-standard.md').read_text()
+        start = text.index('**Misses per data branch')
+        end = text.index('\n\n', text.index('|', start))
+        table = text[start:end]
+        bad = table.replace('0.008', '9.999', 1)
+        self.assertNotEqual(bad, table)
+        self.reject_report(text[:start] + bad + '\n\n' + table + text[end:], 'duplicate matrix')
+
+    def test_duplicate_sections_rows_and_summaries(self):
+        text = (ROOT / 'examples/i5-8350U-standard.md').read_text()
+        for line, message in [('### Test 1 — Threshold Sum', 'duplicate.*section'),
+                              ('| Sorted |', 'duplicate.*row'),
+                              ('**Slowdown:**', 'summary'),
+                              ('**Loop-exit curve:**', 'duplicate.*curve')]:
+            with self.subTest(line=line):
+                actual = next(s for s in text.splitlines() if s.startswith(line))
+                self.reject_report(text.replace(actual, actual+'\n'+actual, 1), message)
+
+    def test_unexpected_summary_row(self):
+        text = (ROOT / 'examples/i5-8350U-standard.md').read_text()
+        row = next(s for s in text.splitlines() if s.startswith('| Sorted |'))
+        self.reject_report(text.replace(row, row+'\n'+row.replace('Sorted', 'Invented'), 1), 'row labels')
 
 
 if __name__ == '__main__':

@@ -385,6 +385,7 @@ def report_sections(path):
                 words = line.split()
                 if len(words) > 2 and words[1] == "Test" and words[2].isdigit():
                     current = int(words[2])
+                    check(current not in sections, f"duplicate Test {current} section")
                     sections[current] = []
             if current is not None:
                 sections[current].append(line)
@@ -401,15 +402,24 @@ def cells(line):
     return [c.strip() for c in line.strip().strip("|").split("|")]
 
 
-def table_row(section, label):
-    """The header cells and the row cells for label, or (None, None)."""
+def variant_table(section, column):
+    """All rows of tables with the requested Variant header column."""
     header = None
+    rows = []
     for line in section.splitlines():
-        if line.startswith("| Variant |"):
+        if line.startswith('| Variant |'):
             header = cells(line)
-        elif line.startswith(f"| {label} |"):
-            return header, cells(line)
-    return None, None
+        elif not line.startswith('|'):
+            header = None
+        elif header and column in header and not line.startswith('|---'):
+            rows.append((header, cells(line)))
+    return rows
+
+
+def table_row(section, label, column="Time (ms)"):
+    found = [(header, row) for header, row in variant_table(section, column) if row[0] == label]
+    check(len(found) <= 1, f"duplicate table row {label!r}")
+    return found[0] if found else (None, None)
 
 
 def miss_rate_valid(meta, counts):
@@ -473,6 +483,7 @@ def check_loop_params(variants):
 
 def curve_table(section):
     """The loop-exit curve's table lines (header first), or []."""
+    check(section.count(LOOP_CURVE) <= 1, "duplicate loop-exit curve")
     if LOOP_CURVE not in section:
         return []
     lines = []
@@ -500,7 +511,7 @@ def check_loop_curve(records, variants, sections):
         prm = v["params"]
         mine = [t for t in trials if t["test"] == 6 and t["variant"] == variant]
         med = representative(mine)[0]
-        header, row = table_row(curve, v["label"])
+        header, row = table_row(curve, v["label"], "Cycles/iter")
         check(row is not None, f"{where}: no curve row")
         col = dict(zip(header, row))
         cycles, misses = med["counts"]["cycles"], med["counts"]["misses"]
@@ -588,6 +599,7 @@ def t5_matrices(section):
             blocks = int(inner.split(",")[0].split()[1])
             e = int(inner.split("E=")[1])
             key = (what, blocks, e)
+            check(key not in tables, f"duplicate matrix {key}")
             tables[key] = []
         elif key and line.startswith("|"):
             tables[key].append(line)
@@ -659,7 +671,7 @@ def check_threshold_note(variants, sections, test):
           f"Test {test}: rows differ in cond_true or pass_items")
     c, n = rows[0]["cond_true"], rows[0]["pass_items"]
     want = f"_Elements > 128: {c} of {n} per pass ({100.0 * c / n:.1f}%)._"
-    check(want in sections.get(test, ""), f"Test {test}: report lacks {want!r}")
+    check(sections.get(test, "").count(want) == 1, f"Test {test}: report must show {want!r} once")
     return 1
 
 
@@ -667,6 +679,24 @@ def check_report(records, variants, path):
     sections = report_sections(path)
     trials = by_type(records, "trial")
     several = records[0]["trials"] > 1
+    check(set(sections) == set(records[0]['tests']), 'report sections differ from selected tests')
+    for test, section in sections.items():
+        expected = [v['label'] for (t, _), v in variants.items() if t == test and
+                    not (v.get('params') or {}).get('skipped')]
+        actual = [row[0] for _, row in variant_table(section, 'Time (ms)')]
+        check(sorted(actual) == sorted(expected), f'Test {test}: report row labels differ from variants (missing or duplicate table row)')
+        summaries = []
+        for p in by_type(records, 'pair'):
+            if p['test'] != test:
+                continue
+            if p['ratio_label'] and p['slowdown'] is not None:
+                summaries.append(f"**{p['ratio_label']}:** {p['slowdown']:.2f}×")
+            if p['cost_shown']:
+                summaries.append(cost_line(p))
+        actual = [line for line in section.splitlines() if line.startswith('**') and
+                  ' per data branch (blocks ' not in line and line != LOOP_CURVE and
+                  not line.startswith('**Effective user-cycle rate during measurements:**')]
+        check(sorted(actual) == sorted(summaries), f'Test {test}: summary lines differ (missing, unexpected or duplicate summary)')
     rows = 0
     for (test, variant), v in variants.items():
         mine = [t for t in trials if t["test"] == test and t["variant"] == variant]
