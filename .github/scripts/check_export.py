@@ -87,35 +87,135 @@ def by_type(records, kind):
     return [r for r in records if r.get("type") == kind]
 
 
+def unique_records(records, kind, key):
+    result = {}
+    for r in by_type(records, kind):
+        identity = key(r)
+        check(identity not in result, f"duplicate {kind} identity {identity}")
+        result[identity] = r
+    return result
+
+
+def expected_t5(profile, backend=None):
+    """Revision 4 grids, independently enumerated from the release contract."""
+    small, large = (1, 4, 16, 64), (256, 512)
+    groups = {
+        "quick": ((small, (8, 32), 256), (large, (16,), 96)),
+        "standard": ((small, (8, 16, 32, 64, 128, 256), 256), (large, (16, 32, 48), 96)),
+        "research": ((small, (8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256), 768),
+                     (large, (16, 32, 48), 96), ((1,), (512, 1024, 4096, 16384, 65536), 65536)),
+    }[profile]
+    exposures = {"quick": (8,), "standard": (512,), "research": (8, 64, 512)}[profile]
+    rows = [(n, l, blocks, e, 0, g) for e in exposures
+            for g, (ns, ls, blocks) in enumerate(groups) for n in ns for l in ls]
+    db = (32, 2048) if profile == "quick" else (32, 64, 128, 256, 512, 1024, 2048)
+    rows += [(1, l, 65536, exposures[-1], family, len(groups))
+             for family, l in [(1, 2), (2, 2)] + [(3, l) for l in db] + [(4, 65536)]]
+    if backend == 'c':
+        rows = [r for r in rows if r[0] == 1] + [r for r in rows if r[0] > 1]
+    return rows
+
+
+def expected_t6(profile):
+    standard = (1, 2, 3, 4, 8, 16, 32, 34, 35, 36, 40, 44, 48, 64, 74, 75, 92, 94, 96, 256)
+    counts = {"quick": (1, 2, 4, 16, 64, 256), "standard": standard,
+              "research": tuple(range(1, 161)) + (192, 256, 384, 512)}[profile]
+    return [(c, 1) for c in counts] + ([(c, 2) for c in standard] if profile == "research" else [])
+
+
 def check_structure(records):
     meta = records[0]
     check(meta.get("type") == "meta", "first record is not meta")
+    unique_records(records, "meta", lambda r: 0)
     check(meta.get("schema") == 2, f"schema {meta.get('schema')}, want 2")
     check(meta.get("revision") == 4, f"revision {meta.get('revision')}, want 4")
     check(meta.get("profile") in PROFILES, f"profile {meta.get('profile')!r}, want one of {PROFILES}")
     check(meta.get("results_ok") is True,
           "meta results_ok is not true: a kernel result differed from its reference")
-    kernels = {k["id"] for k in by_type(records, "kernel")}
-    variants = {(v["test"], v["variant"]): v for v in by_type(records, "variant")}
-    for v in variants.values():
-        skipped = (v.get("params") or {}).get("skipped")   # Test 5: never measured
-        check(v["kernel"] in kernels or (skipped and v["kernel"] is None),
-              f"variant {v['test']}/{v['variant']}: no kernel {v['kernel']}")
-    trials = by_type(records, "trial")
-    check(trials, "export has no trial records")
+    check(type(meta.get("trials")) is int and 1 <= meta["trials"] <= 99, "invalid trial count")
+    selected = meta.get("tests", [])
+    check(selected and len(selected) == len(set(selected)) and set(selected) <= set(TEST_IDS),
+          "invalid selected tests")
+    kernels = unique_records(records, "kernel", lambda r: r["id"])
+    variants = unique_records(records, "variant", lambda r: (r["test"], r["variant"]))
+    tests = unique_records(records, "test", lambda r: r["test"])
+    pairs = unique_records(records, "pair", lambda r: r["pair"])
+    unique_records(records, "trial", lambda r: r["seq"])
+    unique_records(records, "trial", lambda r: (r["test"], r["pair"], r["variant"], r["trial"]))
+    check(set(tests) == set(selected), f"test records {sorted(tests)} differ from selected tests {selected}")
+    for n, t in tests.items():
+        check(t.get("id") == TEST_IDS[n], f"Test {n}: incorrect test id")
+    check(all(r.get("type") in ("meta", "test", "kernel", "variant", "trial", "pair") for r in records),
+          "unknown record type")
+    check(all(v["test"] in selected for v in variants.values()), "variant outside selected tests")
+    wanted_pairs = set()
+    skipped = set()
+    for n in selected:
+        count = {1: 2, 2: 17, 3: 14, 4: 4, 5: len(expected_t5(meta['profile'])),
+                 6: len(expected_t6(meta['profile']))}[n]
+        size_skip = (n == 2 and meta["size"] % 16 != 0) or (n == 3 and meta["size"] % 64 != 0)
+        want = set() if size_skip else set(range(count))
+        got = {v for t, v in variants if t == n}
+        check(got == want, f"Test {n}: variant set {sorted(got)}, expected {sorted(want)}")
+        if size_skip:
+            continue
+        grid5 = expected_t5(meta['profile'], meta['kernel_backend'])
+        members = {1: [(0, 1)], 2: [(3*b+a, 3*b+2) for b in range(5) for a in (0, 1)],
+                   3: [(2*i, 2*i+1) for i in range(7)], 4: [(0, 2), (0, 1), (2, 3)],
+                   5: [(next(i for i, r in enumerate(grid5) if r[4] == 3 and r[1] == 32),
+                        next(i for i, r in enumerate(grid5) if r[4] == 4))], 6: []}[n]
+        wanted_pairs.update((n, a, b) for a, b in members)
+        if n == 5:
+            minimum = 1 << (16 if meta['profile'] == 'quick' else 22)
+            budget = 1 << {'quick': 24, 'standard': 27, 'research': 28}[meta['profile']]
+            for v, expected in enumerate(grid5):
+                row = variants[(5, v)]
+                prm = row.get('params') or {}
+                keys = ('N', 'L', 'blocks', 'exposure', 'family', 'group')
+                check(tuple(prm.get(k) for k in keys) == expected, f"Test 5 variant {v}: incorrect grid cell")
+                sites, period, blocks, exposure, family, _ = expected
+                passes = max((minimum + sites*blocks-1)//(sites*blocks),
+                             (64*period + blocks-1)//blocks) if family == 0 else 64
+                reason = 2 if meta['kernel_backend'] == 'c' and sites > 1 else (
+                    1 if sites * (exposure*period + blocks*passes) > budget else 0)
+                check(prm.get('passes') == passes, f"Test 5 variant {v}: incorrect passes")
+                check(prm.get('reason') == reason and prm.get('skipped') == int(reason != 0),
+                      f"Test 5 variant {v}: incorrect skip state")
+                if reason:
+                    skipped.add((5, v))
+        if n == 6:
+            budget = 1 << (18 if meta['profile'] == 'quick' else 24)
+            for v, (c, body) in enumerate(expected_t6(meta['profile'])):
+                prm = variants[(6, v)].get('params') or {}
+                check((prm.get('C'), prm.get('body'), prm.get('loops')) == (c, body, budget//c),
+                      f"Test 6 variant {v}: incorrect grid cell")
+    comparisons = [(p['test'], p['a'], p['b']) for p in pairs.values()]
+    check(len(comparisons) == len(set(comparisons)) and set(comparisons) == wanted_pairs,
+          "pair comparisons differ from expected comparisons")
+    expected_streams = {}
+    for p in pairs.values():
+        for v in (p['a'], p['b']):
+            expected_streams[(p['test'], p['pair'], v)] = set(range(meta['trials']))
+    for key, v in variants.items():
+        if key in skipped:
+            check(v['kernel'] is None and v['work'] == 0 and v['pass_items'] is None and
+                  v['input_hash'] is None, f"skipped variant {key} has work, kernel or input")
+            continue
+        check(v['kernel'] in kernels, f"variant {key}: no kernel {v['kernel']}")
+        if not any(t == key[0] and variant == key[1] for t, _, variant in expected_streams):
+            expected_streams[(key[0], None, key[1])] = set(range(meta['trials']))
+    observed = {}
+    trials = by_type(records, 'trial')
+    check(trials, 'export has no trial records')
     for t in trials:
-        check((t["test"], t["variant"]) in variants,
-              f"trial seq {t['seq']}: no variant {t['test']}/{t['variant']}")
-    tests = {t["test"]: t for t in by_type(records, "test")}
-    for n in sorted({t["test"] for t in trials}):
-        check(n in tests, f"no test record for Test {n}")
-        check(tests[n].get("id") == TEST_IDS[n],
-              f"Test {n}: id {tests[n].get('id')!r}, want {TEST_IDS[n]!r}")
-    used = {t["pair"] for t in trials if t["pair"] is not None}
-    recorded = {p["pair"] for p in by_type(records, "pair")}
-    check(used == recorded, f"trial pairs {sorted(used)} differ from pair records {sorted(recorded)}")
-    ok("structure: meta first, schema 2, revision 4, test records, every trial has a variant and kernel, "
-       "every pair has a record")
+        stream = (t['test'], t['pair'], t['variant'])
+        check(stream in expected_streams, f"trial seq {t['seq']}: unexpected stream or pair member {stream}")
+        observed.setdefault(stream, set()).add(t['trial'])
+    check(set(observed) == set(expected_streams), 'missing measurement streams')
+    for stream, indices in expected_streams.items():
+        check(observed[stream] == indices, f"stream {stream}: trial indices {sorted(observed[stream])}, expected {sorted(indices)}")
+    check(sorted(t['seq'] for t in trials) == list(range(len(trials))), 'trial sequence is not contiguous')
+    ok('structure: unique records, selected tests, complete grids, comparisons and trial streams')
     return variants
 
 

@@ -124,6 +124,9 @@ grep -q '^| Array size | Repetitions | Perf counters | Compiler |$' "$dir/report
 # --json: every trial and summary as JSON Lines; check_export.py rebuilds
 # the summaries from the trials and compares them with the report.
 check_export=$(dirname "$0")/check_export.py
+if ! python3 "$(dirname "$0")/check_export_test.py" >"$dir/integrity.out" 2>&1; then
+    echo "FAIL export integrity regressions"; cat "$dir/integrity.out"; fail=1
+fi
 export_ok() {
     if ! python3 "$check_export" "$@" >"$dir/check.out" 2>&1; then
         echo "FAIL check_export.py $*"; cat "$dir/check.out"; fail=1
