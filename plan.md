@@ -374,6 +374,7 @@ Describe the result as correlation reach for this construction. Neither a sharp 
 - [x] Match Test 2 outcome counts and add the bounded bias/ordering sweep.
 - [x] Replace Test 3's unmatched indexing kernels and normalize leaf shapes.
 - [x] Add direct branch/branchless comparisons for both input orders.
+- [x] Preserve all standard-profile pairs in the hardware-analysis summary, including Test 4's ratio-only branchless comparisons.
 - [x] Archive and analyze replacement native multi-machine evidence: GCC on i5-8350U, i7-4770 and Raspberry Pi 4, plus AMD under WSL2 (2026-11-01). GCC/Clang code-generation coverage still comes from CI; these hardware runs cover GCC and the recorded layouts only.
 - [x] Update documentation, CLI/report fixtures, and comparison labels.
 

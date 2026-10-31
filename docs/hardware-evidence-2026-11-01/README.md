@@ -72,6 +72,8 @@ python3 docs/hardware-evidence-2026-11-01/analyze.py . /tmp/branch-evidence-anal
 
 It writes `summary.json` and the tables [test5.csv](test5.csv) and
 [test6.csv](test6.csv). The CSVs here are derived summaries, not raw archives.
+`summary.json` retains every standard-profile pair in `standard_pairs`, including
+Test 4's branchless/branch ratios, which have no effective-cost line.
 The script assumes the campaign's complete grids; validate inputs first using
 `check_export.py EXPORT --report REPORT --code-manifest MANIFEST --binary BINARY`,
 and `--kernel-counts COUNTS` from `check_kernels.sh --counts BINARY`.

@@ -225,7 +225,7 @@ for archive in sorted(root.glob("hardware-evidence-*.tar.gz")):
         for r in runs
         if r["meta"]["profile"] == "standard"
         for p in r["rows"]
-        if p["type"] == "pair" and p.get("cost_shown")
+        if p["type"] == "pair"
     ]
     out[host] = stats
 if not out:
