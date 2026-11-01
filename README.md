@@ -11,6 +11,8 @@ This repository, `branch-bench-private`, was created from `branch-bench` (previo
 
 Serena has been removed from this repository because its token usage outweighed its benefits. Agent guidance is maintained in [AGENTS.md](AGENTS.md), which [CLAUDE.md](CLAUDE.md) also includes; development does not require Serena or its memories.
 
+Measurement and workload terms are defined in [GLOSSARY.md](GLOSSARY.md).
+
 ## The tests
 
 1. **Threshold Sum** sums the bytes above 128 in a sorted and a shuffled copy of the same random array, and prints how many bytes per pass are above 128 (about half).
@@ -64,9 +66,10 @@ This writes the report file in addition to the normal
 console output. An existing file is overwritten, and a new one is
 readable only by you. The program exits with status 1 on errors,
 including an invalid option or a kernel result that differs from the
-reference computed without the kernel (Tests 1–6 check every reported row's
-representative result). A mismatch also ends the console output and report
-with an ERROR line, so its numbers are not mistaken for valid ones.
+reference computed without the kernel (Tests 1–6 check every measured trial's
+result, including all comparisons contributing to a pooled row). A mismatch
+also ends the console output and report with an ERROR line, so its numbers
+are not mistaken for valid ones.
 
 The report heading shows the CPU's maximum (turbo/boost) clock where
 Linux reports it. Where it does not (WSL2, most VMs), the heading is the
