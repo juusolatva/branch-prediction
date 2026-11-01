@@ -2,8 +2,9 @@
 
 Repository context: this roadmap continues in `branch-bench-private`, created from `branch-bench` (previously `branch_bench`) for private development. The public `branch-bench` repository remains at version 1.0.0. The release stages below concern continued development here.
 
-Status (2026-10-31): historical roadmap with Stages 1–3 shipped in benchmark
-revision 4. Stages 4–5 remain proposed. Current implementation guidance is
+Status (2026-11-01): historical roadmap with Stages 1–3 shipped in benchmark
+revision 4. Stage 4 has started with a development-only layout foundation;
+Tests 7–8 and Stage 5 remain proposed. Current implementation guidance is
 in README.md and AGENTS.md; do not replay historical implementation steps.
 
 The audit follow-up validates every measured checksum, enforces complete
@@ -14,12 +15,15 @@ The manifest is required evidence for future Stage 4 layout experiments.
 Runtime addresses under ASLR, placement replication and emitted-code graph
 validation remain Stage 4 work.
 
-The original i5-8350U/Pi pilot exports were kept outside this checkout and
-are still unavailable here. README records the reported profile choices;
-the checked-in example is evidence of format and one standard run. Raw
-multi-machine/multi-seed pilot acceptance is not independently certified.
-Archive those artifacts, or collect replacement hardware evidence, before
-claiming broader acceptance. This cannot be completed from source alone.
+The original i5-8350U/Pi pilot exports remain unavailable. Replacement evidence
+from 2026-11-01 now covers native i5-8350U, i7-4770 and Raspberry Pi 4 GCC
+builds, plus Ryzen 5 9600X under WSL2: standard/research profiles, three seeds,
+six trials, 24 runs with matching reports, exports, manifests and binaries.
+[The analysis](docs/hardware-evidence-2026-11-01/README.md) records archive hashes,
+checks and acceptance limits. Raw archives remain local, excluded from Git.
+This closes the missing replacement-evidence task for those configurations;
+it does not certify native AMD, native Clang, layout replication or universal
+steady-state training. The revision-4 profiles remain unchanged.
 
 PRNG/profile identity and expanded Test 5 budgets now have explicit export
 fields. Richer model-specific PMU configuration and code-validation artifacts
@@ -370,7 +374,8 @@ Describe the result as correlation reach for this construction. Neither a sharp 
 - [x] Match Test 2 outcome counts and add the bounded bias/ordering sweep.
 - [x] Replace Test 3's unmatched indexing kernels and normalize leaf shapes.
 - [x] Add direct branch/branchless comparisons for both input orders.
-- [ ] **Partial acceptance:** controlled kernels and CI checks cover GCC/Clang and x86-64/AArch64; this follow-up does not supply fresh native multi-machine evidence.
+- [x] Preserve all standard-profile pairs in the hardware-analysis summary, including Test 4's ratio-only branchless comparisons.
+- [x] Archive and analyze replacement native multi-machine evidence: GCC on i5-8350U, i7-4770 and Raspberry Pi 4, plus AMD under WSL2 (2026-11-01). GCC/Clang code-generation coverage still comes from CI; these hardware runs cover GCC and the recorded layouts only.
 - [x] Update documentation, CLI/report fixtures, and comparison labels.
 
 **Gate:** Independent references, intended branches/calls, equal-work comparisons, and denominator checks pass. Clang acceptance changes from detecting known lost branches to requiring the new validated kernels to preserve them. Different machine-code backends are identified, not assumed numerically interchangeable.
@@ -381,14 +386,14 @@ Describe the result as correlation reach for this construction. Neither a sharp 
 - [x] Retain de Bruijn controls with accurate learnability labels.
 - [x] Replace old Test 6 with same-PC loop-exit experiments.
 - [x] Pilot and freeze standard-profile grids, exposure budgets, and measurement lengths.
-- [ ] **Partial acceptance:** hardware observations and limitations are documented; archive the missing pilot exports or collect replacement evidence.
+- [x] Collect and analyze replacement hardware evidence (2026-11-01); preserve local archives and document their hashes and limitations. Fixed exposure remains explicit: the Pi still changes between 64 and 512 periods, and repeated trials retain predictor state. Historical pilot exports remain unavailable.
 - [x] Publish the version migration notes and a reproducible example report/export.
 
 **Gate:** Every first-release test has a complete measurement contract. No standard output claims physical predictor capacity or pure recovery latency. Test 5 reports unresolved training/cache effects; Test 6 reports its actual loop construction. Hardware-specific conclusions are limited to validated events and machines.
 
 ### Stage 4 — Layout infrastructure and Tests 7–8
 
-- [ ] Implement checked code emission where needed and independent byte/graph validation.
+- [x] Implement development-only checked x86-64/AArch64 code emission and independent byte/graph validation ([milestone contract and checks](docs/superpowers/plans/2026-11-01-stage4-layout-foundation.md)). This is a correctness harness, not new benchmark measurements; revision 4 and Tests 1–6 remain unchanged. Native AArch64 execution and static linking are wired into CI, pending execution there.
 - [ ] Add branch type/density experiments with controlled conditions and dependencies.
 - [ ] Add working-set sweeps with matched legal jump encodings and exact termination accounting.
 - [ ] Add layout replication and optional validated front-end diagnostic groups.

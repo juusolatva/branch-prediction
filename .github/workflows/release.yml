@@ -13,6 +13,9 @@ on:
     paths:
       - .github/workflows/release.yml
       - .github/gcc-latest/**
+      - .github/scripts/layout_*
+      - .github/scripts/check_layout.py
+      - branch_bench.c
 
 permissions:
   contents: read
@@ -61,7 +64,9 @@ jobs:
             -e flags -e commit -e ARCH "$image" sh -ec '
               gcc --version
               gcc $flags -DBUILD_FLAGS="\"$flags\"" -DBUILD_COMMIT="\"$commit\"" \
-                -o "dist/branch_bench-$commit-linux-$ARCH" branch_bench.c'
+                -o "dist/branch_bench-$commit-linux-$ARCH" branch_bench.c
+              gcc $flags -Wall -Wextra -pedantic -Werror -o dist/layout_test \
+                .github/scripts/layout_test.c .github/scripts/layout_abi.S'
 
       # The checks run outside the build container, which also shows that the
       # binary needs nothing from it.
@@ -84,6 +89,14 @@ jobs:
               exit 1
             fi
           fi
+
+      - name: Check static generated-layout harness
+        run: |
+          if readelf -l dist/layout_test | grep -q INTERP; then
+            echo "layout harness is dynamically linked"; exit 1
+          fi
+          python3 .github/scripts/check_layout.py ./dist/layout_test \
+            --require-execution --output "$RUNNER_TEMP/layout-static"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
