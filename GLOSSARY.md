@@ -11,8 +11,12 @@ The identity of a measurement protocol, including its workloads, preparation, co
 _Avoid_: Release version as a synonym for benchmark revision.
 
 **Test**:
-A named experiment containing variants and any comparisons between them; its identity includes the benchmark revision because a test number can be reused for a different experiment.
-_Avoid_: Kernel, variant, or run as a synonym for test.
+A named experiment containing variants and any comparisons between them; it is identified by its test id (such as `pattern-matrix` or `loop-exits`) and the benchmark revision, because a test number can be reused for a different experiment.
+_Avoid_: Kernel, variant, or run as a synonym for test; a bare test number without its revision.
+
+**Skipped test**:
+A selected test that measures nothing because the run's settings violate its size rule (such as a `--size` that is not a multiple of the test's period or target count); it registers no variants.
+_Avoid_: Skipped variant as a synonym for skipped test.
 
 **Run**:
 One execution of the selected tests with a shared set of experiment settings.
@@ -23,22 +27,30 @@ A predefined selection of pattern-matrix and loop-exit configurations, including
 
 **Kernel**:
 The workload routine exercised by a variant; the same kernel can serve several variants or tests.
-_Avoid_: Test or variant as a synonym for kernel.
+_Avoid_: Test or variant as a synonym for kernel; kernel for the operating-system kernel without saying so.
+
+**Kernel backend**:
+The implementation a kernel was built from: hand-written assembly that fixes its branches, or a C fallback whose branches depend on the compiler.
+_Avoid_: Assuming every build runs the same instructions for a kernel.
 
 **Variant**:
 One configuration within a test, defined by its workload, input, and experiment parameters; it can participate in more than one comparison or be skipped without measurements.
 _Avoid_: Trial as a synonym for variant.
 
 **Skipped variant**:
-A configured variant registered with zero work, no trials, and an explicit skip reason (such as exceeding the point budget or lacking backend kernel support).
-_Avoid_: Failed trial or omitted variant.
+A configured variant registered with zero work, no trials, and an explicit skip reason (such as exceeding the point budget or lacking a kernel in this kernel backend).
+_Avoid_: Failed trial, omitted variant, or skipped test.
 
 **Trial**:
 One timed kernel invocation for a variant, with its elapsed time, computed result, and any usable hardware counts; preparation is outside the trial's measured interval.
 _Avoid_: Pass, training run, or repetition without specifying the unit.
 
+**Usable counts**:
+A trial's hardware counts when its counter group started, stopped, was read, and ran successfully; a trial without usable counts keeps its elapsed time but is excluded from counter summaries.
+_Avoid_: Treating an open counter as proof that every trial's counts are usable.
+
 **Pass**:
-One complete traversal of a variant's input; a trial can contain multiple passes.
+One complete traversal of a variant's input, in tests whose kernels traverse an input repeatedly; a trial can contain multiple passes.
 _Avoid_: Trial as a synonym for pass.
 
 **Training**:
@@ -58,11 +70,11 @@ The actual trial with the median elapsed time across all measurements of a varia
 _Avoid_: Average trial, per-counter median.
 
 **Pooled row**:
-A reported variant row whose representative trial and summary statistics are drawn from the pooled trials of multiple paired comparisons (such as Test 2 shuffled or Test 4 branch rows).
-_Avoid_: Assuming every reported row contains exactly -n measured trials.
+A reported variant row whose representative trial and fastest–slowest range are drawn from the pooled trials of multiple paired comparisons (such as the revision-4 Test 2 shuffled and Test 4 branch rows); each comparison's ratio and effective cost still use only that comparison's trial pairs.
+_Avoid_: Assuming every reported row contains exactly -n measured trials, or that pair statistics are pooled.
 
 **Work per trial**:
-The workload quantity used to normalize a variant's measurements: processed elements across all passes, indirect calls, data-branch executions, or completed inner loops, depending on the test.
+The workload quantity used to normalize a variant's measurements: processed elements across all passes, indirect calls, data-branch executions, or completed executions of an inner loop (not its iterations), depending on the test.
 _Avoid_: Branch count as a synonym for every work unit.
 
 **Reference result**:
@@ -76,16 +88,20 @@ One branch instruction at a particular code location, regardless of how many tim
 _Avoid_: Branch execution or distinct pattern as a synonym for static branch site.
 
 **Hardware branch**:
-Any control-transfer instruction executed by the CPU pipeline (including loop branches, function calls, returns, and indirect jumps) counted by hardware performance counters.
-_Avoid_: Data branch as a synonym for total hardware branches.
+A user-mode control-transfer instruction (including loop branches, function calls, returns, and indirect jumps) counted by the hardware branch event; whether that event counts retired or speculatively executed branches depends on the architecture and the event used.
+_Avoid_: Data branch as a synonym for total hardware branches; assuming the same event population on every CPU.
 
 **Data branch**:
 A conditional branch whose direction depends on an input value, distinguished from branches that control traversal or repetition.
 _Avoid_: Every conditional branch as a synonym for data branch.
 
+**Indirect branch**:
+A call or jump whose target address comes from a register or memory location rather than an immediate displacement; returns also have dynamic targets but are predicted separately and are not counted as indirect branches here.
+_Avoid_: Conditional data branch as a synonym for indirect branch.
+
 **Indirect dispatch**:
-A control-transfer instruction whose target address is resolved dynamically from a register or memory location rather than an immediate displacement.
-_Avoid_: Conditional data branch as a synonym for indirect dispatch.
+Selecting a target from a table by a loaded index and calling it through one indirect call site; the index load, the call, the target's return, and the loop branch are all part of the dispatch workload.
+_Avoid_: Treating the indirect call as the only branch in the dispatch workload.
 
 **Bias**:
 The fraction of input conditions that are true; it describes frequency without specifying their order, the fraction of taken branches, or a misprediction probability.
@@ -108,12 +124,24 @@ The configured number of condition values in a pattern word; for example, the wo
 _Avoid_: Fundamental period as a synonym for word length.
 
 **Fundamental period**:
-The length of the shortest sequence whose repetition reproduces the entire pattern word.
+The length of the shortest prefix whose whole repeats reproduce the entire pattern word; it always divides the word length, so a word with no such shorter prefix has a fundamental period equal to its length.
 _Avoid_: Configured word length when a shorter repeating sequence exists.
 
 **Matrix cell**:
 A pattern-matrix input configuration comprising a static site count, word length, blocks per pass, and pattern family; the same cell can be measured at several training exposures.
 _Avoid_: Point budget or matrix group as a synonym for matrix cell.
+
+**Pattern family**:
+The rule that generates a matrix cell's per-site streams: independent random words (the main family) or one of the controls.
+_Avoid_: Word length or bias as a synonym for pattern family.
+
+**Control**:
+A pattern-matrix cell with a known construction (constant, alternating, de Bruijn, or balanced reference), measured at one site and one training exposure to anchor the random-word matrix.
+_Avoid_: Calling a control's result a predictor property.
+
+**Matrix group**:
+A set of random-word matrix cells sharing one list of site counts, one list of word lengths, and one block count, so each site count keeps one data footprint across word lengths; each group is reported as its own matrices per training exposure.
+_Avoid_: Matrix cell or profile as a synonym for matrix group.
 
 **Block**:
 One step through a pattern-matrix input, supplying one condition value to each static data-branch site.
@@ -146,12 +174,12 @@ The sum of B's elapsed times divided by the sum of A's elapsed times within one 
 _Avoid_: Ratio of representative times.
 
 **Effective extra cycles per additional miss**:
-The sum of signed cycle differences divided by the sum of signed miss differences across usable trial pairs in a selected equal-work, same-kernel comparison, available when the additional misses are sufficient to resolve it.
+The sum of signed cycle differences (B − A) divided by the sum of signed miss differences across trial pairs whose trials both have usable counts, in the one selected equal-work, same-kernel comparison of a test; it requires both counters, at least one such pair, and at least 1000 additional misses per pair. Short form: effective cost.
 _Avoid_: Pipeline recovery latency, universal misprediction penalty, or branchless-versus-branch cost.
 
-**Inconclusive comparison**:
-An equal-work paired comparison whose miss difference is insufficient to reliably compute an effective cycle penalty, reported with raw counter deltas instead of a resolved ratio.
-_Avoid_: Zero cost or negligible misprediction penalty.
+**Inconclusive effective cost**:
+An effective cost whose summed miss difference is below the resolution threshold, reported with its raw cycle and miss differences instead of a ratio; the comparison's time ratio is still reported normally.
+_Avoid_: Zero cost, negligible misprediction penalty, or inconclusive comparison.
 
 **Miss percentage**:
 Measured hardware misses as a percentage of measured hardware branches, meaningful only when both counters describe the same known event population.
@@ -162,7 +190,7 @@ Aggregate measured hardware misses divided by the known data-branch executions i
 _Avoid_: Per-site miss rate or attributed data-branch misses.
 
 **Effective user-cycle rate during measurements**:
-Total measured user-mode cycles divided by total elapsed wall time over trials with usable cycle counts, excluding training; preemption and time in the kernel can lower this rate.
+Total measured user-mode cycles divided by total elapsed wall time over trials with usable cycle counts, excluding training; preemption and operating-system kernel time can lower this rate.
 _Avoid_: Core clock, boost clock, or instantaneous frequency.
 
 **Code layout**:
