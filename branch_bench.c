@@ -4042,9 +4042,11 @@ static void run_test7(FILE *report)
            " site executions per row)\n", profile_names[profile], n, measured, p->budget);
     printf("  %s\n\n", T7_DESC);
 
-    /* One entry per grid row (n >= measured), so the counter below stays in range. */
-    ReportRow *rows = calloc((size_t)n, sizeof *rows);
-    Work *works = calloc((size_t)n, sizeof *works);
+    /* One entry per grid row (n >= measured), so the counter below stays in
+     * range; t7_rows() never returns less than one row. */
+    const size_t slots = n > 0 ? (size_t)n : 1;
+    ReportRow *rows = calloc(slots, sizeof *rows);
+    Work *works = calloc(slots, sizeof *works);
     int *pairs = calloc((size_t)n / 2 + 1, sizeof *pairs);
     if (!rows || !works || !pairs) { perror("calloc"); exit(1); }
     int next = 0;   /* measured rows are variants 0, 1, ... in grid order */
