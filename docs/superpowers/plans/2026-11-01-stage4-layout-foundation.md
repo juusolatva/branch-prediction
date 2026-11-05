@@ -49,8 +49,8 @@ emission/validation evidence. Static binaries must exercise this same path.
   final-binary manifest with hashes; retain actual mapped entry addresses
   when execution succeeds. These are development artifacts, not schema-2 runs.
 - [x] Wire GCC/Clang and native x86-64/AArch64 CI, sanitizer/non-Linux/static checks.
-  Native AArch64 execution and static linking still need execution in CI;
-  local libraries/headers do not support those builds here.
+  Both have since passed in hosted CI (see CI verification below); local
+  libraries/headers do not support those builds here.
 - [x] Document invocation, backend limits and next integration steps; verify
   ordinary revision-4 kernels match the baseline disassembly.
 
@@ -61,7 +61,7 @@ emission/validation evidence. Static binaries must exercise this same path.
 - Independently decoded 68 AArch64 layouts using cross-binutils, with execution
   explicitly skipped on this host. Both architectures reject twelve external
   negative fixtures for the expected defect. AArch64 ABI assembly assembles
-  with the cross assembler; a complete native execution is still a CI gate.
+  with the cross assembler; native execution passed in CI (below).
 - Clang ASan/UBSan (including leak detection outside the sandbox's ptrace),
   MSan and static analysis pass. Local gcov reports 181/184 layout-module
   executable lines covered (98.4%); this is not a SonarQube gate result.
@@ -73,7 +73,16 @@ emission/validation evidence. Static binaries must exercise this same path.
   changes are made by this milestone.
 - Local GCC sanitizer runtimes/static libc and AArch64 libc headers are
   unavailable. Clang sanitizer runtimes were used locally; static and native
-  AArch64 builds are wired into the existing hosted CI/release matrices.
+  AArch64 builds run in the hosted CI/release matrices.
+
+## CI verification
+
+- Native AArch64: CI's arm64 GCC job (run 41382017182, 2026-11-02) ran
+  `check_layout.py --require-execution` and reported 68 independently decoded
+  layouts, 68 native executions and 12 rejected negative fixtures.
+- Static linking: the release workflow's pull-request run 41254795678
+  (2026-11-01) built the static harness without an `INTERP` header on x86-64
+  and aarch64; each reported 68 native executions with `--require-execution`.
 
 Use `check_layout.py --require-execution` in native acceptance jobs so an
 unexpected skip cannot stand in for an ABI test. Default developer checks

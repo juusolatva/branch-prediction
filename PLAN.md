@@ -2,9 +2,10 @@
 
 Repository context: this roadmap continues in `branch-bench-private`, created from `branch-bench` (previously `branch_bench`) for private development. The public `branch-bench` repository remains at version 1.0.0. The release stages below concern continued development here.
 
-Status (2026-11-01): historical roadmap with Stages 1–3 shipped in benchmark
-revision 4. Stage 4 has started with a development-only layout foundation;
-Tests 7–8 and Stage 5 remain proposed. Current implementation guidance is
+Status (2026-11-05): historical roadmap with Stages 1–3 shipped in benchmark
+revision 4. Stage 4's development-only layout foundation is complete, including native
+AArch64 and static execution in CI (2026-11-05); Test 7 is in progress, and
+Test 8 and Stage 5 remain proposed. Current implementation guidance is
 in README.md and AGENTS.md; do not replay historical implementation steps.
 
 The audit follow-up validates every measured checksum, enforces complete
@@ -393,7 +394,7 @@ Describe the result as correlation reach for this construction. Neither a sharp 
 
 ### Stage 4 — Layout infrastructure and Tests 7–8
 
-- [x] Implement development-only checked x86-64/AArch64 code emission and independent byte/graph validation ([milestone contract and checks](docs/superpowers/plans/2026-11-01-stage4-layout-foundation.md)). This is a correctness harness, not new benchmark measurements; revision 4 and Tests 1–6 remain unchanged. Native AArch64 execution and static linking are wired into CI, pending execution there.
+- [x] Implement development-only checked x86-64/AArch64 code emission and independent byte/graph validation ([milestone contract and checks](docs/superpowers/plans/2026-11-01-stage4-layout-foundation.md)). This is a correctness harness, not new benchmark measurements; revision 4 and Tests 1–6 remain unchanged. Native AArch64 execution and static linking have since passed in hosted CI.
 - [ ] Add branch type/density experiments with controlled conditions and dependencies.
 - [ ] Add working-set sweeps with matched legal jump encodings and exact termination accounting.
 - [ ] Add layout replication and optional validated front-end diagnostic groups.
