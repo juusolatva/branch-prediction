@@ -3912,20 +3912,37 @@ static void layout_emit_skipped(FILE *report, const LayoutRow *t, int n, const L
     }
 }
 
+/* A prepared layout test: its rows, its pairs (pa[k] → pb[k]), how it
+ * logs a row's parameters, and its notes. */
+typedef struct {
+    LayoutRow         *t;
+    int                n;
+    const int         *pa;
+    const int         *pb;
+    int                pairs;
+    void             (*params)(const LayoutRow *);
+    const char *const *notes;
+    int                n_notes;
+} LayoutTest;
+
 /* Runs a prepared layout test: measures every pair, logs parameters,
  * emits the rows, skips, ratios ("N=… S=… P=…: b vs a"), curve and notes,
  * and releases the layouts. */
-static void layout_run(FILE *report, LayoutRow *t, int n, const LayoutText *x,
-                       const int *pa, const int *pb, int pairs,
-                       void (*params)(const LayoutRow *), const char *const *notes, int n_notes)
+static void layout_run(FILE *report, const LayoutTest *lt, const LayoutText *x)
 {
+    LayoutRow *t = lt->t;
+    const int n = lt->n;
+    const int *pa = lt->pa;
+    const int *pb = lt->pb;
+    const int pairs = lt->pairs;
+    void (*params)(const LayoutRow *) = lt->params;
     const int measured = layout_number(t, n);
     /* One entry per grid row (n >= measured), so the counter in
      * layout_assign() stays in range; a grid has at least one row. */
     const size_t slots = n > 0 ? (size_t)n : 1;
     ReportRow *rows = calloc(slots, sizeof *rows);
     Work *works = calloc(slots, sizeof *works);
-    int *pair_ids = calloc(slots, sizeof *pair_ids);
+    int *pair_ids = calloc(pairs > 0 ? (size_t)pairs : 1, sizeof *pair_ids);
     if (!rows || !works || !pair_ids) { perror("calloc"); exit(1); }
     layout_assign(t, n, x, rows, works);
     for (int k = 0; k < pairs; k++)
@@ -3946,7 +3963,7 @@ static void layout_run(FILE *report, LayoutRow *t, int n, const LayoutText *x,
         emit_pair_ratio(report, x->ratio_console[k], x->ratio_md[k], pair_ids[k], "");
     }
     if (measured) layout_curve(report, t, n, x);
-    layout_notes(report, notes, n_notes);
+    layout_notes(report, lt->notes, lt->n_notes);
     layout_release(t, n);
     free(rows);
     free(works);
@@ -4138,7 +4155,8 @@ static void run_test7(FILE *report)
     printf("TEST 7 — Branch Throughput  (%s profile: %d rows, %d measured, %" PRIu64
            " site executions per row)\n", profile_names[profile], n, measured, p->budget);
     printf("  %s\n\n", T7_DESC);
-    layout_run(report, t, n, &text, pa, pb, pairs, t7_params, notes, T5_LEN(notes));
+    const LayoutTest lt = { t, n, pa, pb, pairs, t7_params, notes, T5_LEN(notes) };
+    layout_run(report, &lt, &text);
     free(t);
 }
 
@@ -4299,7 +4317,8 @@ static void run_test8(FILE *report)
     printf("TEST 8 — Taken-Branch Working Set  (%s profile: %d rows, %d measured, %" PRIu64
            " jump executions per row)\n", profile_names[profile], n, measured, p->budget);
     printf("  %s\n\n", T8_DESC);
-    layout_run(report, t, n, &text, pa, pb, pairs, t8_params, notes, T5_LEN(notes));
+    const LayoutTest lt = { t, n, pa, pb, pairs, t8_params, notes, T5_LEN(notes) };
+    layout_run(report, &lt, &text);
     free(t);
 }
 
