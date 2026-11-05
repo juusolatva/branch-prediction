@@ -7,9 +7,10 @@ binaries let this analysis compare the earlier campaign directly, with the
 same inputs and kernel instructions. Its main findings concern **code
 placement**:
 
-- Moving an unchanged kernel within its 64-byte line changed equal-work ratios
-  of Tests 1–4 by up to a third on the Pi and Intel machines, without changing
-  their misses.
+- Where unchanged kernels had moved within their 64-byte line, equal-work
+  ratios of Tests 1–4 differed by up to a third on the Pi and Intel machines,
+  with misses unchanged. Placement is the best-supported explanation; the
+  campaigns, five days apart, do not isolate it.
 - Tests 7–8 layouts can enter a slow state that persists for every trial of a
   run but not across runs. This happened under WSL2 and on the Pi, never on
   the Intel machines.
@@ -57,7 +58,9 @@ through `awk -v`, which turns `\.` into "any character" (hence the `awk:
 warning: escape sequence` lines in the Pi's archived output). Test 6's
 inner-loop count therefore counted `blr`, `bic`, `bfi` or `bti` as
 conditional branches. A scratch AArch64 `loop_exit` with a `bic` in its inner
-loop failed with "found 2" and passes after the fix (`b[.][a-z]+`). The Pi
+loop failed with "found 2" and passes after the fix (`b[.][a-z]+`).
+`.github/scripts/loop_lookalike_fixture.c` (`bic` and `bfi`, "found 3"
+before the fix) now keeps this in CI as an acceptance check. The Pi
 binaries of both campaigns contain no such instruction and give identical
 verdicts and `--counts` before and after the fix, so no earlier result
 changes.
@@ -81,7 +84,7 @@ Test 7 has no seeded input, and Test 8's sequential rows have none either, so
 their three runs per profile are repeat observations, each with a fresh
 mapping. Ratios come from the exported pair records.
 
-## Code placement changes equal-work results
+## Code placement and equal-work results
 
 Revisions 5 and 6 changed no Tests 1–6 kernel, but added code that moved
 them. The analysis compares each machine's runs with its 2026-11-01 runs:
@@ -114,29 +117,38 @@ three standard runs:
 
 The Pi is the clearest case. Its OS kernel, compiler, inputs and
 instructions are unchanged, and kernels that kept their line offset
-reproduce to a median 0.0%. The two kernels that moved by 4 bytes changed
-their equal-work ratios by 9–14%, far beyond their within-campaign seed
-range (≤ 0.6%). On licepad, sorted branchless/branch crossed 1: branchless
+reproduce to a median 0.0%. The ratios of the two kernels that moved by
+4 bytes differ by 9–14%, far beyond their within-campaign seed range
+(≤ 0.6%). On licepad, sorted branchless/branch crossed 1: branchless
 lost on sorted input in this build after winning in the previous one. On
 palvelin, the 2026-11-01 report's Test 3 anomaly (T = 2 cyclic at 0.904–0.923
 misses per dispatch) disappeared. Its T = 2 shuffled/cyclic ratio went from
 0.65 to 2.81 because the cyclic sequence became predictable. Test 3's caller
-and leaves all moved, so this is a placement-dependent predictor outcome, not
-a property of a two-target cycle.
+and leaves all moved, which is consistent with a placement-dependent predictor
+outcome rather than a property of a two-target cycle.
 
-licepad's environment also differed (load, charging, effective user-cycle rate
-3.36–3.44 GHz against 3.53 GHz earlier), so its row changes cannot be assigned
-to placement alone. The Pi and taistelu, with matching environments and
-opposite placement outcomes, can be.
+These are two campaigns five days apart, not an A/B test of two builds. The
+recorded conditions match on the Pi and taistelu (OS kernel, microcode,
+compiler, governor). But the 2026-11-01 campaign did not record power source,
+background load or host SMT activity, so those cannot be shown to match.
+Placement is the explanation the data support best. Two observations hold
+regardless of that: on the Pi, kernels that kept their line offset reproduce
+while the two that moved do not, and under WSL2 nothing moved and Tests 1, 2
+and 4 reproduce. Unrecorded conditions would have to affect only the moved
+kernels to explain this. licepad's environment differed measurably (load,
+charging, effective user-cycle rate 3.36–3.44 GHz against 3.53 GHz earlier),
+so its changes cannot be attributed to placement even to that degree.
+Alternating two builds with different kernel placements in one session would
+isolate the effect.
 
 Effective costs moved too. Test 1's effective extra cycles per additional miss
 are now 23.02–23.25 (licepad, was 21.48–21.57), 21.65–21.67 (palvelin, was
 21.39–21.46), 20.20–20.21 (Pi, was 20.49) and 24.65–24.73 (taistelu, was
 24.72–24.77). The Pi's Test 2 cost is 16.20–16.21 (was 15.43–15.44). Test 3's
 T64 costs are 24.95–25.20 (licepad), 21.47–21.52 (palvelin) and 31.99–32.82
-(taistelu); the Pi's stays inconclusive. A cost is therefore a property of
-one build's placement as well as of the workload. Two builds' costs, or
-ratios, are comparable only with matching kernel line offsets (or a
+(taistelu); the Pi's stays inconclusive. A cost therefore likely depends on
+one build's placement as well as on the workload. Compare two builds' costs or
+ratios only after checking that their kernel line offsets match (or against a
 measured placement distribution).
 
 **Test 6** is the exception among the placement-sensitive tests. Every
@@ -311,9 +323,10 @@ noise. Durations still do not replace a duration-scaling experiment.
 - Keep the revision-6 workload and profiles. No functional failure was found
   in the benchmark. The one defect was in `check_kernels.sh`'s AArch64
   pattern and is fixed.
-- **Placement is a first-order variable.** A single build gives one sample of
-  kernel placement. Ratios and effective costs of Tests 1–5 can shift by tens
-  of percent between builds whose code is identical. Before comparing builds,
+- **Placement is likely a first-order variable.** A single build gives one
+  sample of kernel placement. Ratios and effective costs of Tests 1–5 differed
+  by tens of percent between builds whose code is identical; a same-session
+  A/B of two placements would confirm the cause. Before comparing builds,
   compare the kernels' line offsets: `code_manifest.py` records them, and
   `analyze.py` reports them for archived baselines. Placement replication
   (several placements of the same kernel in one build or campaign) remains the

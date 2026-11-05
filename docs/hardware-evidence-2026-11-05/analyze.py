@@ -107,18 +107,27 @@ def row_values(runs, profile, max_test=6):
 def compare(old, new):
     """Tests 1-6 rows of an earlier campaign against this one, per kernel.
 
-    Inputs must be identical (input hashes are compared); kernel moves come
-    from the code manifests (link addresses, not runtime addresses)."""
+    Input hashes of one shared seed are compared (inputs_seed is None when
+    the campaigns share no seed). Rows pool every seed of a campaign, so
+    seeded rows are compared like for like only when the seed sets match.
+    Kernel moves come from the code manifests (link addresses, not runtime
+    addresses)."""
+    # Inputs follow the seed, so compare a standard run of a seed both
+    # campaigns used (the smallest one); without one, report no comparison.
+    standard = [
+        {r["meta"]["seed"]: r for r in runs if r["meta"]["profile"] == "standard"}
+        for runs in (old, new)
+    ]
+    shared = sorted(set(standard[0]) & set(standard[1]))
     hashes = [
         {
             (v["test"], v["label"].strip()): v["input_hash"]
-            for v in runs[0]["variants"].values()
-            if v["test"] <= 4 and runs[0]["meta"]["profile"] == "standard"
+            for v in by_seed[shared[0]]["variants"].values()
+            if v["test"] <= 4
         }
-        for runs in (
-            [r for r in old if r["meta"]["profile"] == "standard" and r["meta"]["seed"] == 1],
-            [r for r in new if r["meta"]["profile"] == "standard" and r["meta"]["seed"] == 1],
-        )
+        if shared
+        else {}
+        for by_seed in standard
     ]
     placement = {}
     po, pn = old[0]["placement"], new[0]["placement"]
@@ -171,6 +180,7 @@ def compare(old, new):
         "new_compiler": new[0]["meta"]["compiler"],
         "old_os_kernel": old[0]["meta"]["kernel"],
         "new_os_kernel": new[0]["meta"]["kernel"],
+        "inputs_seed": shared[0] if shared else None,
         "inputs_identical": sum(hashes[0][k] == hashes[1].get(k) for k in hashes[0]),
         "inputs_compared": len(hashes[0]),
         "line_offset_changed": sorted(

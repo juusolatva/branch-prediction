@@ -141,6 +141,17 @@ jobs:
             esac
           done
 
+      # A valid loop_exit whose inner loop holds non-branch instructions that
+      # start like a branch (AArch64 bic/bfi); an older AArch64 pattern
+      # counted them as conditional branches.
+      - name: Kernel check accepts branch look-alikes in a loop
+        run: |
+          out="$RUNNER_TEMP/check_fixture.txt"
+          gcc $BENCH_FLAGS $WARN_FLAGS -o "$RUNNER_TEMP/loop_lookalike" .github/scripts/loop_lookalike_fixture.c
+          .github/scripts/check_kernels.sh "$RUNNER_TEMP/loop_lookalike" > "$out" || true
+          cat "$out"
+          grep -q '^ok   Test 6 loop_exit$' "$out"
+
       # Built without $JCC_FLAGS, so its deliberately misplaced jump stays.
       - name: JCC check finds a jump ending on a 32-byte boundary
         if: runner.arch == 'X64'
