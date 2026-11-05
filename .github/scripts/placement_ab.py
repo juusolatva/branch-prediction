@@ -61,7 +61,8 @@ def kernel_offsets(manifest):
     offsets = {}
     for kernel, own in by_kernel.items():
         callees = CALLEES.get(kernel)
-        extra = [x for k, xs in by_kernel.items() if callees and callees.fullmatch(k) for x in xs]
+        extra = ([x for k, xs in by_kernel.items() if callees.fullmatch(k) for x in xs]
+                 if callees else [])
         offsets[kernel] = tuple(sorted(own + extra))
     return offsets
 
@@ -237,14 +238,10 @@ def analyze(directory):
             basis = kernels_
         else:
             key, basis = placements, None  # kernels outside the manifest: every symbol
-        groups = []  # pads with equal offsets of the measured kernels
+        by_key = collections.defaultdict(list)  # pads with equal offsets of the measured kernels
         for pad in pads:
-            for group in groups:
-                if key[group[0]] == key[pad]:
-                    group.append(pad)
-                    break
-            else:
-                groups.append([pad])
+            by_key[key[pad]].append(pad)
+        groups = list(by_key.values())
         moved = [(a, b) for a, b in pairs if key[a] != key[b]]
         if any(key[a] == key[b] for a, b in separated):
             verdict = 'same-offset pair separated'

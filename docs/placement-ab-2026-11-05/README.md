@@ -28,7 +28,10 @@ with `-n 6`, pinned to CPU 0 (read back in every export). Every run passed
 `check_export.py` against its report, code manifest and binary, every build
 passed `check_kernels.sh` (and `check_jcc.sh` on x86-64), and every build's
 normalized kernel disassembly equals pad 0's. Re-running `placement_ab.py
-analyze` on the extracted archives reproduces each archived `analysis.md`.
+analyze` from `aab3422` (the analyzer the runs used) on the extracted
+archives reproduces each archived `analysis.md`. The current analyzer gives
+the per-kernel verdicts, Groups, build flags and chance estimate used
+below, so its output differs from the archived files.
 
 | Host | CPU | Compiler | Pads kept | Rounds | Runs |
 | --- | --- | --- | --- | ---: | ---: |
