@@ -113,10 +113,14 @@ static long fake_perf_event_open(const struct perf_event_attr *attr, int group_f
 
 /*
  * Read exactly the arguments, with the types, that branch_bench.c passes for
- * the syscalls it makes: perf_event_open(&pe, 0, -1, group_fd, 0) (a pointer
- * and four ints) and sched_{set,get}affinity(0, sizeof mask, mask).  Reading
- * more arguments than the caller passed, or an int as a long, is undefined
+ * the syscalls it makes: perf_event_open(&pe, 0, -1, group_fd, 0) (a
+ * struct perf_event_attr * and four ints) and sched_{set,get}affinity(0,
+ * sizeof mask, mask) (an int, a size_t and an unsigned long *).  Reading more
+ * arguments than the caller passed, or with another type (an int as a long,
+ * or a pointer as a differently qualified or void pointer), is undefined
  * behaviour.  Update these cases when branch_bench.c's calls change.
+ * Forwarded arguments are widened to long, the register-sized words glibc's
+ * syscall() reads.
  */
 long syscall(long number, ...)
 {
@@ -127,7 +131,7 @@ long syscall(long number, ...)
     long ret;
     va_start(ap, number);
     if (number == __NR_perf_event_open) {
-        const struct perf_event_attr *attr = va_arg(ap, const struct perf_event_attr *);
+        const struct perf_event_attr *attr = va_arg(ap, struct perf_event_attr *);
         (void)va_arg(ap, int);              /* pid */
         (void)va_arg(ap, int);              /* cpu */
         int group_fd = va_arg(ap, int);
@@ -136,8 +140,8 @@ long syscall(long number, ...)
     } else if (number == __NR_sched_setaffinity || number == __NR_sched_getaffinity) {
         int pid = va_arg(ap, int);
         size_t len = va_arg(ap, size_t);
-        void *mask = va_arg(ap, void *);
-        ret = real(number, pid, len, mask);
+        unsigned long *mask = va_arg(ap, unsigned long *);
+        ret = real(number, (long)pid, (long)len, (long)(uintptr_t)mask);
     } else {
         /* Other programs under LD_PRELOAD (the smoke test's shell and
          * python3) may call syscall() with any number.  A generic forwarder
