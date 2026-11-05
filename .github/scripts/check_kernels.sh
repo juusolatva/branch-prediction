@@ -66,7 +66,7 @@ case $arch in
         ;;
     aarch64)
         branchless='(csel|csinc|csinv|csneg|cset|csetm|cinc|cinv|cneg|adcs?|sbcs?|ngcs?)[[:space:]]'
-        cond_branch='(b\.[a-z]+|cbz|cbnz|tbz|tbnz)[[:space:]]'
+        cond_branch='(b[.][a-z]+|cbz|cbnz|tbz|tbnz)[[:space:]]'
         simd='[vq][0-9]+'
         ;;
     *)
