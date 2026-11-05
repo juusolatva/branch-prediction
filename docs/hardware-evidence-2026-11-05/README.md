@@ -326,7 +326,7 @@ noise. Durations still do not replace a duration-scaling experiment.
 - **Placement is likely a first-order variable.** A single build gives one
   sample of kernel placement. Ratios and effective costs of Tests 1–5 differed
   by tens of percent between builds whose code is identical; a same-session
-  A/B of two placements would confirm the cause. Before comparing builds,
+  A/B of two placements (`placement-ab.sh`) would confirm the cause. Before comparing builds,
   compare the kernels' line offsets: `code_manifest.py` records them, and
   `analyze.py` reports them for archived baselines. Placement replication
   (several placements of the same kernel in one build or campaign) remains the

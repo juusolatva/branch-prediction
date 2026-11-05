@@ -172,6 +172,14 @@ jobs:
             exit 1
           fi
 
+      # Timings in a VM mean nothing; this checks that a pad moves the kernels'
+      # line offsets without changing their instructions, and that the runs,
+      # checks and analysis complete.
+      - name: Placement A/B moves the kernels and completes
+        run: |
+          PADS="0 32" ROUNDS=1 TRIALS=1 TESTS=1 ./placement-ab.sh
+          grep -q '^| 32 | 32 | ' placement-ab-*/analysis.md
+
   # Ubuntu 24.04's GCC 13 lags the GCC people build with locally, and codegen
   # (lost branches, jump layout) changes between versions.
   gcc-latest:

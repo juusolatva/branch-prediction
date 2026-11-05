@@ -12,3 +12,6 @@ build_wrapper_output/
 /hardware-evidence-*.tar.gz
 /hardware-evidence-*.tar.gz.sha256
 /hardware-evidence-*/
+/placement-ab-*.tar.gz
+/placement-ab-*.tar.gz.sha256
+/placement-ab-*/
