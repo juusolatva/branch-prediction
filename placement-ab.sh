@@ -7,9 +7,12 @@
 #
 # Each build is run.sh's, plus "-include" of a header holding one top-level
 # ".skip P" at the start of .text, which shifts every function after it by
-# P bytes, up to the next alignment that absorbs it (32 bytes with GCC on
-# x86-64 and AArch64; other toolchains may differ). Pad 0 is the ordinary
-# run.sh build. Pads are tried in order and kept while their kernel line
+# P bytes, up to the next alignment that absorbs it (GCC 14-15 move code in
+# 32-byte steps on x86-64 and AArch64, GCC 16 on x86-64 in 16-byte steps).
+# ALIGN=N adds -falign-functions/-loops/-jumps/-labels=N to every build, pad 0
+# included, so smaller pads survive (ALIGN=4 moves every kernel by exactly
+# P bytes on AArch64); the builds are then no longer run.sh's. Without ALIGN,
+# pad 0 is the ordinary run.sh build. Pads are tried in order and kept while their kernel line
 # offsets are new; pad 64 is added as a control with pad 0's line offsets at
 # other absolute addresses. Every build's normalized kernel disassembly must
 # equal pad 0's, and every run must pass check_export.py and be pinned.
@@ -27,6 +30,8 @@
 #   PADS="0 4 ..."    candidate pads in bytes (default: 0 4 8 ... 60)
 #   MAX_PLACEMENTS=N  distinct placements to keep, pad 0 included (default: 3)
 #   CONTROL=0         leave out the pad-64 control
+#   ALIGN=N           GCC code alignment for every build (power of two, 1-64;
+#                     default: GCC's own, as in run.sh)
 # Needs gcc, python3, git and binutils (objdump, nm, readelf).
 
 set -euo pipefail
@@ -38,8 +43,13 @@ tests=${TESTS:-"1 2 3 4"}
 pads=${PADS:-"$(seq -s ' ' 0 4 60)"}
 max_placements=${MAX_PLACEMENTS:-3}
 control=${CONTROL:-1}
+align=${ALIGN:-}
 arch=$(uname -m)
 
+case $align in
+    ''|1|2|4|8|16|32|64) ;;
+    *) echo "ALIGN must be a power of two from 1 to 64: '$align'" >&2; exit 1 ;;
+esac
 for n in ${rounds:-1} "$trials" "$max_placements" $pads; do
     case $n in ''|*[!0-9]*) echo "not a non-negative integer: '$n'" >&2; exit 1 ;; esac
 done
@@ -79,7 +89,7 @@ helper=.github/scripts/placement_ab.py
     echo "## date";      date -Iseconds
     echo "## uname";     uname -a
     echo "## commit";    git describe --always --dirty 2>/dev/null || echo unknown
-    echo "## settings";  echo "cpu=$cpu rounds=$rounds trials=$trials tests=$tests pads=$pads max_placements=$max_placements control=$control"
+    echo "## settings";  echo "cpu=$cpu rounds=$rounds trials=$trials tests=$tests pads=$pads max_placements=$max_placements control=$control align=${align:-default}"
     echo "## perf_event_paranoid"; echo "$paranoid"
     echo "## gcc";       gcc --version | head -1
     echo "## lscpu";     lscpu 2>/dev/null || echo unavailable
@@ -100,6 +110,9 @@ case $arch in
     x86_64 | amd64)
         flags="$flags -Wa,-mbranches-within-32B-boundaries,-malign-branch=jcc+fused+jmp+call+ret+indirect" ;;
 esac
+if [ -n "$align" ]; then
+    flags="$flags -falign-functions=$align -falign-loops=$align -falign-jumps=$align -falign-labels=$align"
+fi
 commit=$(git describe --always --dirty 2>/dev/null) || commit=""
 
 finish() {  # archive the output, whatever happened, and exit

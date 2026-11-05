@@ -10,7 +10,11 @@ placement**:
 - Where unchanged kernels had moved within their 64-byte line, equal-work
   ratios of Tests 1–4 differed by up to a third on the Pi and Intel machines,
   with misses unchanged. Placement is the best-supported explanation; the
-  campaigns, five days apart, do not isolate it.
+  campaigns, five days apart, do not isolate it. The
+  [same-session placement A/B](../placement-ab-2026-11-05/README.md) since
+  confirmed it on the Intel machines for most metrics (not Test 3's T = 64
+  ratio) and found a 32-byte shift ineffective on the Pi, whose 4-byte move
+  is still untested.
 - Tests 7–8 layouts can enter a slow state that persists for every trial of a
   run but not across runs. This happened under WSL2 and on the Pi, never on
   the Intel machines.
@@ -139,7 +143,11 @@ kernels to explain this. licepad's environment differed measurably (load,
 charging, effective user-cycle rate 3.36–3.44 GHz against 3.53 GHz earlier),
 so its changes cannot be attributed to placement even to that degree.
 Alternating two builds with different kernel placements in one session would
-isolate the effect.
+isolate the effect. The [placement A/B](../placement-ab-2026-11-05/README.md)
+did this: on licepad and palvelin one of its builds has exactly the
+2026-11-01 offsets, and it reproduces the Test 3 T = 2 anomaly, Test 1's
+ratio and cost changes and licepad's branchless/branch crossing, but not the
+Test 3 T = 64 ratio change.
 
 Effective costs moved too. Test 1's effective extra cycles per additional miss
 are now 23.02–23.25 (licepad, was 21.48–21.57), 21.65–21.67 (palvelin, was
@@ -325,8 +333,9 @@ noise. Durations still do not replace a duration-scaling experiment.
   pattern and is fixed.
 - **Placement is likely a first-order variable.** A single build gives one
   sample of kernel placement. Ratios and effective costs of Tests 1–5 differed
-  by tens of percent between builds whose code is identical; a same-session
-  A/B of two placements (`placement-ab.sh`) would confirm the cause. Before comparing builds,
+  by tens of percent between builds whose code is identical; the
+  same-session [placement A/B](../placement-ab-2026-11-05/README.md)
+  confirmed line offset as the cause on the x86-64 machines. Before comparing builds,
   compare the kernels' line offsets: `code_manifest.py` records them, and
   `analyze.py` reports them for archived baselines. Placement replication
   (several placements of the same kernel in one build or campaign) remains the
