@@ -3269,11 +3269,18 @@ typedef enum {
 #define LAYOUT_MAX_NODES 32768u
 #define LAYOUT_MAX_BYTES (3u << 20)
 typedef struct {
-    int arch, kind;
-    size_t nodes, spacing, placement;
+    int    arch;
+    int    kind;
+    size_t nodes;
+    size_t spacing;
+    size_t placement;
 } LayoutSpec;
 typedef struct {
-    size_t nodes_offset, setup, tail, exit, bytes;
+    size_t nodes_offset;   /* site 0 */
+    size_t setup;          /* flag setup before site 0 */
+    size_t tail;           /* closure */
+    size_t exit;           /* ret */
+    size_t bytes;
 } LayoutInfo;
 typedef struct {
     void *base;
@@ -4035,8 +4042,9 @@ static void run_test7(FILE *report)
            " site executions per row)\n", profile_names[profile], n, measured, p->budget);
     printf("  %s\n\n", T7_DESC);
 
-    ReportRow *rows = calloc((size_t)(measured ? measured : 1), sizeof *rows);
-    Work *works = calloc((size_t)(measured ? measured : 1), sizeof *works);
+    /* One entry per grid row (n >= measured), so the counter below stays in range. */
+    ReportRow *rows = calloc((size_t)n, sizeof *rows);
+    Work *works = calloc((size_t)n, sizeof *works);
     int *pairs = calloc((size_t)n / 2 + 1, sizeof *pairs);
     if (!rows || !works || !pairs) { perror("calloc"); exit(1); }
     int next = 0;   /* measured rows are variants 0, 1, ... in grid order */
