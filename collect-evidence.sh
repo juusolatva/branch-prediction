@@ -9,7 +9,7 @@
 #
 # Usage: ./collect-evidence.sh
 # Environment overrides:
-#   CPU=N           CPU to pin to (default: the lowest allowed CPU). Choose
+#   BENCH_CPU=N     CPU to pin to (default: the lowest allowed CPU). Choose
 #                   a performance core on hybrid machines.
 #   SEEDS="a b c"   seeds (default: 0xdeadbeefcafe1234 1 2)
 #   TRIALS=N        trials per comparison (default: 6)
@@ -34,13 +34,13 @@ for tool in gcc python3 git objdump nm readelf; do
     command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 1; }
 done
 
-cpu=${CPU:-$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')}
+cpu=${BENCH_CPU:-$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')}
 # branch_bench continues unpinned when it cannot pin, so reject a CPU outside
 # this process's affinity mask (offline or disallowed) before any run.
 if ! python3 -c 'import os, sys
 c = sys.argv[1]
 sys.exit(0 if c.isdigit() and int(c) in os.sched_getaffinity(0) else 1)' "$cpu"; then
-    echo "CPU=$cpu is not in the allowed CPU set:" \
+    echo "BENCH_CPU=$cpu is not in the allowed CPU set:" \
          "$(python3 -c 'import os; print(sorted(os.sched_getaffinity(0)))')" >&2
     exit 1
 fi

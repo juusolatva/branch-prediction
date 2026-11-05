@@ -19,7 +19,7 @@
 #
 # Usage: ./placement-ab.sh
 # Environment overrides:
-#   CPU=N             CPU to pin to (default: the lowest allowed CPU)
+#   BENCH_CPU=N       CPU to pin to (default: the lowest allowed CPU)
 #   ROUNDS=N          rounds; each runs every build once (default: one
 #                     full Williams design, n rounds for n builds, 2n if n is odd)
 #   TRIALS=N          trials per comparison (default: 6)
@@ -53,11 +53,11 @@ for tool in gcc python3 git objdump nm readelf; do
     command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 1; }
 done
 
-cpu=${CPU:-$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')}
+cpu=${BENCH_CPU:-$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')}
 if ! python3 -c 'import os, sys
 c = sys.argv[1]
 sys.exit(0 if c.isdigit() and int(c) in os.sched_getaffinity(0) else 1)' "$cpu"; then
-    echo "CPU=$cpu is not in the allowed CPU set:" \
+    echo "BENCH_CPU=$cpu is not in the allowed CPU set:" \
          "$(python3 -c 'import os; print(sorted(os.sched_getaffinity(0)))')" >&2
     exit 1
 fi

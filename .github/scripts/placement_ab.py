@@ -78,7 +78,15 @@ def kernels(binary):
             continue
         insn = re.sub(r'\b[0-9a-f]+ <[^>]+>', 'ADDR', insn)       # branch/adrp targets
         insn = re.sub(r'-?0x[0-9a-f]+\(%rip\)', 'DISP(%rip)', insn)
-        out.append(insn.strip())
+        if not arm:
+            # Non-PIE builds address static data absolutely: a displacement
+            # without a base register (call *0x41b3a0(,%rax,8)) or a bare
+            # memory operand (mov 0x41b3a0,%eax). Immediates ($0x…) and
+            # displacements from a base register stay.
+            insn = re.sub(r'(?<![\w$])-?0x[0-9a-f]+(?=\(,|,|$)', 'ABS', insn)
+        # objdump pads the mnemonic column only when no prefix precedes it,
+        # so stripping a padding prefix leaves different spacing.
+        out.append(re.sub(r'\s+', ' ', insn).strip())
     if not out:
         raise SystemExit(f'{binary}: no kernels found')
     return '\n'.join(out) + '\n'
