@@ -3945,10 +3945,12 @@ static void layout_run(FILE *report, const LayoutTest *lt, const LayoutText *x)
     int *pair_ids = calloc(pairs > 0 ? (size_t)pairs : 1, sizeof *pair_ids);
     if (!rows || !works || !pair_ids) { perror("calloc"); exit(1); }
     layout_assign(t, n, x, rows, works);
-    for (int k = 0; k < pairs; k++)
-        pair_ids[k] = t[pa[k]].skip == LAYOUT_MEASURED ? layout_measure_pair(&t[pa[k]], &t[pb[k]]) : -1;
+    /* Parameters and inputs (Test 8's bytes) are recorded at setup, from
+     * the prepared layouts, before the first timed call. */
     for (int i = 0; i < n; i++)
         if (t[i].skip == LAYOUT_MEASURED) params(&t[i]);
+    for (int k = 0; k < pairs; k++)
+        pair_ids[k] = t[pa[k]].skip == LAYOUT_MEASURED ? layout_measure_pair(&t[pa[k]], &t[pb[k]]) : -1;
     if (measured) emit_rows(report, x->title, x->desc, rows, measured, &works[0]);
     else if (report) fprintf(report, "### %s\n\n%s\n\n", x->title, x->desc);
     layout_emit_skipped(report, t, n, x, params);
