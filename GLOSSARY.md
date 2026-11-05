@@ -179,6 +179,10 @@ _Avoid_: Branch type for the fill kind, which has no branch.
 One pass through all sites of a generated layout from the first site to the closure; work per trial is sites times traversals.
 _Avoid_: Pass (a data workload's walk over its input) or loop iteration.
 
+**Route**:
+The order in which a generated layout's sites are visited in one traversal: sequential, or a seeded permutation that starts at the first site and visits every site exactly once before the closure.
+_Avoid_: Random jumps, which suggests sites can repeat or be skipped.
+
 **Site spacing and placement**:
 The distance in bytes between consecutive sites of a generated layout, and the offset of the first site from a 64-byte line start within its page-aligned mapping.
 _Avoid_: Alignment as a synonym for placement, or an address that includes the run-time mapping base.
@@ -204,6 +208,10 @@ _Avoid_: Bias or percentage of data branches mispredicted as a synonym for the a
 **Cycles per site**:
 Measured cycles divided by the site executions of a branch-throughput trial; it includes the flag setup, closure and executed padding of the construction, and its inverse is sites per cycle.
 _Avoid_: Branch latency, port count, or pure branch-unit throughput.
+
+**Working-set curve**:
+Cycles per jump of generated jump chains against their jump count, spacing and route; a step in it is an observed transition of that construction.
+_Avoid_: Branch target buffer size, cache size or any table capacity read from a step.
 
 **Misses per data branch**:
 Aggregate measured hardware misses divided by the known data-branch executions in a pattern-matrix trial; the numerator also includes loop and other branches in the measurement window.

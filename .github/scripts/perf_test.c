@@ -924,7 +924,7 @@ static void t5_skips(void)
 static void t7_layouts(void)
 {
     static const int want[] = { 8, 64, 320 };
-    T7Row *t = calloc(T7_MAX_ROWS, sizeof *t);
+    LayoutRow *t = calloc(T7_MAX_ROWS, sizeof *t);
     assert(t);
     for (int prof = PROFILE_QUICK; prof <= PROFILE_RESEARCH; prof++) {
         const T7Profile *p = &t7_profiles[prof];
@@ -933,7 +933,7 @@ static void t7_layouts(void)
             assert(t[i].traversals * t[i].spec.nodes == p->budget && t[i].spec.kind == i % T7_KINDS);
     }
 #if T7_ARCH == LAYOUT_X86
-    T7Row r;
+    LayoutRow r;
     memset(&r, 0, sizeof r);
     r.spec = (LayoutSpec){ LAYOUT_X86, LAYOUT_TAKEN, 64, 32, 28 };
     assert(layout_geometry(&r.spec, &r.info) == LAYOUT_OK);
@@ -958,26 +958,80 @@ static void t7_layouts(void)
     const int n = t7_rows(&t7_profiles[PROFILE_QUICK], t);
     layout_fail_kind = 1;      /* row 2 (not-taken) fails: its pair with fill skips */
     layout_fail_after = 2;
-    t7_prepare_all(t, n);
-    assert(t[0].skip == T7_MEASURED && t[1].skip == T7_MEASURED);
-    assert(t[2].skip == T7_SKIP_MAP && t[3].skip == T7_SKIP_MAP);
-    assert(!t[3].map.base && t[4].skip == T7_MEASURED);
-    assert(t7_number(t, n) == n - 2 && t[2].variant == n - 2 && t[4].variant == 2);
-    for (int i = 0; i < n; i++) if (t[i].skip == T7_MEASURED) assert(layout_chain(&t[i].map, 3) == 3);
-    t7_release(t, n);
+    { int pa[4], pb[4]; layout_prepare_all(t, n, pa, pb, t7_pairs(n, pa, pb)); }
+    assert(t[0].skip == LAYOUT_MEASURED && t[1].skip == LAYOUT_MEASURED);
+    assert(t[2].skip == LAYOUT_SKIP_MAP && t[3].skip == LAYOUT_SKIP_MAP);
+    assert(!t[3].map.base && t[4].skip == LAYOUT_MEASURED);
+    assert(layout_number(t, n) == n - 2 && t[2].variant == n - 2 && t[4].variant == 2);
+    for (int i = 0; i < n; i++) if (t[i].skip == LAYOUT_MEASURED) assert(layout_chain(&t[i].map, 3) == 3);
+    layout_release(t, n);
     t7_rows(&t7_profiles[PROFILE_QUICK], t);
     layout_fail_kind = 2;      /* row 1 (taken) cannot become executable */
     layout_fail_after = 1;
-    t7_prepare_all(t, n);
-    assert(t[0].skip == T7_SKIP_PROTECT && t[1].skip == T7_SKIP_PROTECT && !t[0].map.base);
-    assert(t[2].skip == T7_MEASURED);
-    t7_release(t, n);
+    { int pa[4], pb[4]; layout_prepare_all(t, n, pa, pb, t7_pairs(n, pa, pb)); }
+    assert(t[0].skip == LAYOUT_SKIP_PROTECT && t[1].skip == LAYOUT_SKIP_PROTECT && !t[0].map.base);
+    assert(t[2].skip == LAYOUT_MEASURED);
+    layout_release(t, n);
     layout_fail_kind = 0;
     layout_fail_after = -1;
     variant_count = 0;
 #endif
     free(t);
     puts("ok   Test 7 grids, boundary counts and whole-pair mapping skips");
+}
+
+/* Test 8: every profile's grid, a route that starts at site 0 and visits
+ * every site once, a route that follows --seed and is the same on every
+ * call, and route statistics on a hand-checked layout. */
+static void t8_layouts(void)
+{
+    static const int want[] = { 12, 54, 96 };
+    LayoutRow *t = calloc(T8_MAX_ROWS, sizeof *t);
+    assert(t);
+    for (int prof = PROFILE_QUICK; prof <= PROFILE_RESEARCH; prof++) {
+        const T7Profile *p = &t8_profiles[prof];
+        assert(t8_count(p) == want[prof] && t8_rows(p, t, 0) == want[prof]);
+        for (int i = 0; i < want[prof]; i++)
+            assert(t[i].traversals * t[i].spec.nodes == p->budget && t[i].spec.kind == LAYOUT_JUMP &&
+                   !t[i].order && t[i].spec.nodes <= LAYOUT_MAX_NODES);
+    }
+    const u64 seed = base_seed;
+    size_t *a = t8_route(4096, 64);
+    size_t *b = t8_route(4096, 64);
+    u8 *seen = calloc(4096, 1);
+    assert(seen && a[0] == 0 && !memcmp(a, b, 4096 * sizeof *a));
+    size_t moved = 0;
+    for (size_t i = 0; i < 4096; i++) {
+        assert(a[i] < 4096 && !seen[a[i]]);
+        seen[a[i]] = 1;
+        moved += a[i] != i;
+    }
+    assert(moved > 4000);
+    free(b);
+    base_seed = seed + 1;
+    b = t8_route(4096, 64);
+    assert(memcmp(a, b, 4096 * sizeof *a) != 0);
+    base_seed = seed;
+    free(a);
+    free(b);
+    free(seen);
+    /* N = 4, S = 64: sites at 64, 128, 192, 256, closure at 320, all in the
+     * first page.  Sequential: four 64-byte jumps.  Route 0, 3, 1, 2:
+     * 192 + 128 + 64 bytes between sites, then 128 to the closure. */
+    LayoutRow r;
+    memset(&r, 0, sizeof r);
+    r.spec = (LayoutSpec){ T7_ARCH ? T7_ARCH : LAYOUT_X86, LAYOUT_JUMP, 4, 64, 0 };
+    assert(layout_geometry(&r.spec, &r.info) == LAYOUT_OK);
+    u64 distance;
+    u64 pages;
+    t8_route_stats(&r, &distance, &pages);
+    assert(distance == 4 * 64 && pages == 0);
+    size_t order[] = { 0, 3, 1, 2 };
+    r.order = order;
+    t8_route_stats(&r, &distance, &pages);
+    assert(distance == 3 * 64 + 2 * 64 + 64 + 2 * 64);
+    free(t);
+    puts("ok   Test 8 grids, seeded routes and route statistics");
 }
 
 /* A wrong fastest observation must invalidate a run even when the median
@@ -1050,6 +1104,7 @@ int main(void)
     t5_training();
     t5_skips();
     t7_layouts();
+    t8_layouts();
     every_checksum();
     return 0;
 }

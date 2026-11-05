@@ -22,8 +22,9 @@ Measurement and workload terms are defined in [GLOSSARY.md](GLOSSARY.md).
 5. **Pattern Learnability Matrix** (opt-in) runs N = 1, 4, 16, 64, 256 or 512 conditional branches per block, each repeating its own random L-bit word, after a fixed number of training periods, and shows misses and cycles per data branch as N × L tables. Constant, alternating, de Bruijn and balanced-random patterns are controls.
 6. **Loop Exits** (opt-in) runs one counted inner loop for profile-selected trip counts C (up to 512 in `research`), always on the same branch, and shows cycles per inner iteration and misses per completed loop.
 7. **Branch Throughput** (opt-in) runs generated machine code: N sites of one kind (unconditional jump, conditional taken, conditional not taken, or a nop-fill control without branches) at spacing S and placement P, and shows cycles per site and sites per cycle. It runs on x86-64 and AArch64 Linux; elsewhere it skips.
+8. **Taken-Branch Working Set** (opt-in) runs generated chains of N direct jumps (16 up to 32768) at spacing S, visited in order or in a seeded random order that still visits every jump once per pass, and shows cycles per jump as the chain grows. Same platforms as Test 7.
 
-A run without `-t` runs Tests 1–4. It takes longer than before revision 3 (Test 2 measures 17 rows instead of 2): about 30 s instead of 10 s at the defaults on an i5-8350U laptop. Tests 5–7 run only when selected with `-t` or `--hard` (all seven tests); their grids come from `--profile` (see [Profiles](#profiles)). Results are comparable only within one benchmark revision; RESULTS.md holds revision 1 (see [Seeds and revisions](#seeds-and-revisions)).
+A run without `-t` runs Tests 1–4. It takes longer than before revision 3 (Test 2 measures 17 rows instead of 2): about 30 s instead of 10 s at the defaults on an i5-8350U laptop. Tests 5–8 run only when selected with `-t` or `--hard` (all eight tests); their grids come from `--profile` (see [Profiles](#profiles)). Results are comparable only within one benchmark revision; RESULTS.md holds revision 1 (see [Seeds and revisions](#seeds-and-revisions)).
 
 ## Notes
 
@@ -99,9 +100,9 @@ emptied until both have opened:
 | `type` | One record per | Main fields |
 |---|---|---|
 | `meta` (first line) | run | `schema` 2, `revision`, `profile`, `results_ok` (false when a kernel result differed from its reference), CPU, microcode, arch, kernel, compiler, `kernel_backend` (`asm-x86_64`, `asm-aarch64` or `c`, for the data-branch kernels; each `kernel` record has its own `backend`), build flags, commit, `alignment_policy`, `seed` and `test_seeds`, size/reps/trials, `training_runs` (the untimed runs before each trial of Tests 1–4 and 6; Test 5 trains by exposure instead), `schedule` (`AB/BA`), `affinity`, `hypervisor`, `smt_siblings`, `governor`, `max_ghz`, `effective_user_cycle_ghz`, and per counter its event type, config and `semantics` (`retired`, `speculative`, `cycles`, `unknown`) |
-| `test` | selected test | `test` number, `id` (`threshold-sum`, `bias-ordering`, `indirect-dispatch`, `branch-vs-branchless`, `pattern-matrix`, `loop-exits`, `branch-throughput`), `revision` and `title`; the id says which test a number means, since Test 6 meant Correlation Distance up to revision 3 |
-| `kernel` | kernel | `id`, `revision`, `backend` (`asm-…` or `c`; Test 7's `layout_chain`: `generated-x86_64`, `generated-aarch64` or `none`), `entry` (always `null`), unit, declared `data_branches`, `indirect_calls`, `inner_loop_branches`, `taken_when` (`"false"`: the asm data branch jumps, skipping the update, when its condition is false; `null` for C kernels), tests |
-| `variant` | report row or skipped Test 5 cell or Test 7 layout | `test`, `variant` (row index), `label`, `kernel`, `work` and `unit` per trial; its input, recorded before measuring: `pass_items` (items per pass), `cond_true` (items per pass whose source condition holds) and `input_hash` (FNV-1a of the input buffer), each `null` where the test does not record it; `params`, the test's own parameters (Test 5: `N`, `L`, `blocks`, `passes`, `exposure`, `family`, `group`, `data_bytes`, `skipped`, `reason`, and, for measured cells, `ones`, `distinct`, `short_period`; Test 6: `C`, `loops`, `iters`, `body`; Test 7: `kind`, `N`, `spacing`, `placement`, `traversals`, `skipped`, `reason` and, where emitted, `code_bytes`, `site_bytes`, `executed_padding` (bytes per traversal), `generated_branches` (per call), `cross32_sites`, `cross32_other`, `cross64_sites`, `code_hash`, `entry`), else `null` |
+| `test` | selected test | `test` number, `id` (`threshold-sum`, `bias-ordering`, `indirect-dispatch`, `branch-vs-branchless`, `pattern-matrix`, `loop-exits`, `branch-throughput`, `taken-working-set`), `revision` and `title`; the id says which test a number means, since Test 6 meant Correlation Distance up to revision 3 |
+| `kernel` | kernel | `id`, `revision`, `backend` (`asm-…` or `c`; the `layout_chain` of Tests 7 and 8: `generated-x86_64`, `generated-aarch64` or `none`), `entry` (always `null`), unit, declared `data_branches`, `indirect_calls`, `inner_loop_branches`, `taken_when` (`"false"`: the asm data branch jumps, skipping the update, when its condition is false; `null` for C kernels), tests |
+| `variant` | report row or skipped Test 5 cell or Test 7/8 layout | `test`, `variant` (row index), `label`, `kernel`, `work` and `unit` per trial; its input, recorded before measuring: `pass_items` (items per pass), `cond_true` (items per pass whose source condition holds) and `input_hash` (FNV-1a of the input buffer), each `null` where the test does not record it; `params`, the test's own parameters (Test 5: `N`, `L`, `blocks`, `passes`, `exposure`, `family`, `group`, `data_bytes`, `skipped`, `reason`, and, for measured cells, `ones`, `distinct`, `short_period`; Test 6: `C`, `loops`, `iters`, `body`; Test 7: `kind`, `N`, `spacing`, `placement`, `traversals`, `skipped`, `reason` and, where emitted, `code_bytes`, `site_bytes`, `executed_padding` (bytes per traversal), `generated_branches` (per call), `cross32_sites`, `cross32_other`, `cross64_sites`, `code_hash`, `entry`; Test 8: `N`, `spacing`, `order` (0 sequential, 1 permuted), `traversals`, `skipped`, `reason` and, for measured layouts, `code_bytes`, `mapped_bytes`, `page_size`, `generated_branches`, `jump_bytes` (summed jump distances along the route), `page_changes_4k` (route jumps whose source and target lie in different 4 KiB pages), `entry`; Test 8 records its generated bytes as its input, so `pass_items` is the code size and `input_hash` the code's FNV-1a), else `null` |
 | `trial` | measured trial | `test`, `variant`, `pair`, run-wide `seq`, `trial`, `train_runs` (`null` in Test 5, which trains by exposure), `exposure_before` (Test 5: the kernel's executions per site before this trial's timed call, training included; else `null`), `time_ms`, `result` (the kernel's checksum), `perf_status`, `enabled_ns`/`running_ns`, `counts` (scaled) and `raw_counts` |
 | `pair` | compared pair | `a`/`b` variants, `pairs`, `valid`, summed times, `slowdown`, signed `delta` per counter, `effective_cost` and `cost_status` (`resolved`, `inconclusive`, `unavailable`), and `cost_shown` (the cost line was printed) |
 
@@ -110,8 +111,9 @@ that is not open, a trial whose read failed, a ratio without data) is
 `null`, never 0. `.github/scripts/check_export.py run.jsonl --report
 report.md` rebuilds every pair summary from the trials and checks the
 report's medians, ranges, counter columns, ratios, cost lines, Test 5's
-matrices and exposure records, Test 6's loop-exit curve and Test 7's
-throughput table against them, and re-emits every Test 7 layout. Seeds and counts are 64-bit integers, which exceed the 2⁵³ that
+matrices and exposure records, Test 6's loop-exit curve and the curve
+tables of Tests 7 and 8 against them, and re-emits every Test 7 and 8
+layout (Test 8's routes rebuilt from the seed). Seeds and counts are 64-bit integers, which exceed the 2⁵³ that
 JavaScript numbers (and `jq`) hold exactly; read them with a parser that
 keeps integers, such as Python's `json`.
 
@@ -169,11 +171,12 @@ time of one variant's trials over the other's.
 ./branch_bench -t 5                 # opt-in Test 5 (pattern learnability matrix)
 ./branch_bench -t 6                 # opt-in Test 6 (loop exits)
 ./branch_bench -t 7                 # opt-in Test 7 (branch throughput)
-./branch_bench --hard               # all seven tests
+./branch_bench -t 8                 # opt-in Test 8 (taken-branch working set)
+./branch_bench --hard               # all eight tests
 ./branch_bench -t 5 --profile quick # a small Test 5 grid
 ```
 
-Selected tests run in numeric order. `--hard` runs all seven even when
+Selected tests run in numeric order. `--hard` runs all eight even when
 combined with `-t`.
 
 Test 2 needs a `--size` that is a multiple of 16 (whole periods of
@@ -184,10 +187,10 @@ selected tests still run.
 `--size` sets the elements per array of Tests 1, 2 and 4 (and the calls
 per trial for Test 3); case-insensitive `K`/`M` suffixes mean powers of
 1024. `--reps` sets the passes per trial for Tests 1, 2 and 4; Test 3
-always makes `--size` calls. Neither option changes Tests 5–7, whose
+always makes `--size` calls. Neither option changes Tests 5–8, whose
 sizes come from `--profile`. The defaults (`--size 4M --reps 64`)
 match the sizes in [RESULTS.md](RESULTS.md), but those historical
-revision 1 results are not directly comparable with revision 5.
+revision 1 results are not directly comparable with revision 6.
 `--cpu <N>` pins the whole run to CPU N before the counters open, which
 keeps the scheduler from moving it between cores (e.g. P- and E-cores).
 If the CPU cannot be used, a warning says so, the banner and report say
@@ -198,7 +201,7 @@ Run `./branch_bench --help` for all options.
 ## Profiles
 
 `--profile quick|standard|research` (default `standard`) picks what
-Tests 5–7 measure; Tests 1–4 ignore it. Every expanded value is in
+Tests 5–8 measure; Tests 1–4 ignore it. Every expanded value is in
 the export (`params`), and the banner and report name the profile.
 
 | Profile | Test 5 cells (N × L, blocks per pass) | Test 5 training | Test 6 counts C |
@@ -239,6 +242,19 @@ sites:
 | `standard` | 64, 1024 | 8, 16, 32, 64 | 0, 28 | 2²⁴ | 64 |
 | `research` | 16, 64, 256, 1024, 4096 | 8, 16, 32, 64 | 0, 4, 28, 60 | 2²⁴ | 320 |
 
+Test 8 measures both orders at every combination of its N and S, all at
+P = 0, with T = budget / N traversals:
+
+| Profile | N | S (bytes) | Jump executions per row | Rows |
+|---|---|---|---|---:|
+| `quick` | 16, 256, 4096 | 8, 64 | 2¹⁸ | 12 |
+| `standard` | 16, 64, 256, 1024, 2048, 4096, 8192, 16384, 32768 | 8, 16, 64 | 2²⁴ | 54 |
+| `research` | every power of two from 16 to 32768 | 8, 16, 32, 64 | 2²⁴ | 96 |
+
+The largest layout (N = 32768, S = 64) is 2 MiB. All of a profile's
+layouts are mapped at once: about 11 MiB in `standard` and 15 MiB in
+`research`, plus a host copy of each.
+
 ### Profile choices
 
 The standard profile was frozen from research-profile pilots (`-n 6`,
@@ -272,6 +288,12 @@ S = 8) while P = 0 puts none there, and N = 1024 at S = 32 and 64 makes
 bodies of 32 and 64 KiB. One standard-profile pilot on the i5-8350U
 (`-n 6`, pinned) took 29 s and is kept in [examples](examples/README.md).
 Changing a grid still needs a revision bump.
+
+Test 8's grid follows the plan's range of about 16 to 32768 jumps, with
+denser counts between 1024 and 4096 where the i5-8350U pilot (40 s, in
+[examples](examples/README.md)) showed changes. S = 8 and 16 pack many
+jumps per line; S = 64 puts one jump per 64-byte line, so the same N
+needs eight times the code.
 
 The [2026-11-01 replacement evidence analysis](docs/hardware-evidence-2026-11-01/README.md)
 checks 24 runs across native i5-8350U, i7-4770 and Raspberry Pi 4 systems,
@@ -334,18 +356,30 @@ change the workloads or benchmark revision.
 
 ## Seeds and revisions
 
-Tests 1–5 build their inputs from their own seeds, derived from a base seed,
+Tests 1–5 and 8 build their inputs from their own seeds, derived from a base seed,
 the test number and the input stream. Selecting or reordering tests
 therefore never changes another test's input, and the same command gives
 the same data on every run. `--seed <N>` (decimal, or hex after `0x`; `010` is ten) changes the
 base seed; the banner and report show it when it is given. Test 6 has no
-random input and is unaffected by `--seed`, and so is Test 7.
+random input and is unaffected by `--seed`, and so is Test 7. Test 8's
+permuted routes come from its own seeds, one per (N, S), so `--seed` changes
+them and selecting other tests does not.
 
 The banner and report also show the **benchmark revision**. It goes up
 whenever a change alters what is measured (inputs, warm-up, pairing,
 summaries), even when the test numbers stay the same. Results from
 different revisions are not comparable; the entries in RESULTS.md so far
-are revision 1, and this version is revision 5.
+are revision 1, and this version is revision 6.
+
+### Revision 6 migration
+
+Revision 6 adds Test 8 (`taken-working-set`). Tests 1–7 keep their
+kernels, inputs, grids, training and pairing; Test 7's row handling moved
+into code it shares with Test 8, and its report and export are unchanged.
+Kernel addresses moved again, so revision 5 and 6 numbers are not
+comparable under the revision rule. `--hard` now runs eight tests. The
+export stays schema 2, with `profile_revision` 3; `check_export.py` reads
+revision 4, 5 and 6 exports (Test 7 from revision 5, Test 8 from 6).
 
 ### Revision 5 migration
 
@@ -404,21 +438,22 @@ registers/stack restoration. Unsupported execution backends and failed
 executable mappings have explicit skip statuses.
 Native CI uses `--require-execution` to reject unexpected skips.
 
-This harness has no timing or PMU measurements; Test 7 measures the same
-emitter's layouts (below). Runtime support targets little-endian Linux
+This harness has no timing or PMU measurements; Tests 7 and 8 measure the
+same emitter's layouts (below). Runtime support targets little-endian Linux
 ELF64 ABIs. The emitter is part of every build of `branch_bench.c`.
 
-### Test 7's layouts
+### Layouts of Tests 7 and 8
 
-Test 7 emits each layout into a buffer, validates its bytes and graph with
+Each test emits each layout into a buffer, validates its bytes and graph with
 the restricted validator, copies it into a fresh anonymous mapping,
 validates it again there, and only then makes the mapping read-execute
 (never writable and executable at once). All of a profile's layouts are
 mapped before the first measurement, so each has its own address. The
-export records each layout's `code_hash` (FNV-1a of its bytes), size,
-runtime `entry` address and boundary counts; `check_export.py` builds
+export records each layout's bytes by FNV-1a (Test 7's `code_hash`,
+Test 8's `input_hash`), size and runtime `entry` address, plus Test 7's
+boundary counts and Test 8's route statistics; `check_export.py` builds
 every layout again from the construction contract, independently of the
-C emitter, and requires the same bytes. Rows skip, in pairs, with
+C emitter (Test 8's routes from the seed), and requires the same bytes. Rows skip, in pairs, with
 `reason` 1 when the build cannot execute generated code (the
 `layout_chain` kernel record then has backend `none`), 2 when `mmap`
 fails and 3 when `mprotect` fails.
@@ -436,12 +471,12 @@ runs from an earlier version (single trial, no cycle counter, older
 Test 3 labels). Suffixes such as `(WSL2)` in headings, and clocks where
 Linux reports none, were added by hand.
 
-Keep revision 5 runs in a clearly labelled subsection, separate from the
+Keep revision 6 runs in a clearly labelled subsection, separate from the
 historical revision 1 data. When adding the first newer entry, update the
 RESULTS.md opening notice so “all entries” no longer describes revision 1.
-For all seven tests use
+For all eight tests use
 `./run.sh --hard -n 6 -o hard.md` and give that run its own subsection;
-its final effective user-cycle rate covers all seven tests.
+its final effective user-cycle rate covers all eight tests.
 
 ## Interpreting the results
 
@@ -466,7 +501,7 @@ workload around the branch, so it is not the pipeline's recovery latency.
 The selected comparisons are shuffled vs sorted in Test 1, 1/2 shuffled
 vs periodic in Test 2, 64-target shuffled vs cyclic in Test 3, branch
 shuffled vs sorted in Test 4, and balanced reference vs de Bruijn 32 in
-Test 5. Tests 6 and 7 have no effective-cost line. Branchless vs branch
+Test 5. Tests 6–8 have no effective-cost line. Branchless vs branch
 in Test 4 compares different instructions, so its difference is not a
 pure misprediction penalty.
 Being measured in cycles, it is
@@ -606,3 +641,23 @@ Ryzen 5 9600X under WSL2).
   and code bytes say where each layout sits. Each traversal also runs a
   flag setup, a counter update and two closure branches; compare N = 64
   with larger N (or N = 16 in `research`) to bound that overhead.
+- **Test 8** asks how taken-jump throughput changes as a chain of direct
+  jumps grows, and whether the visiting order matters. Its pairs compare
+  **permuted vs sequential** at one N and S: the same jumps, bytes and
+  encoding (x86 always uses the 5-byte `jmp rel32`, never the 2-byte short
+  form, so no order needs a different encoding), visited in a different
+  order. Read it as curves: cycles per jump against N for each S and order,
+  and against code bytes. On the i5-8350U pilot, sequential chains at
+  S = 8 and 16 stayed near 2 cycles per jump up to N = 4096 and took
+  about 9 from N = 8192, whether the code was 33 or 66 KiB at N = 4096, so
+  that step followed the jump count; at S = 64 sequential chains rose
+  with code bytes instead (about 2 cycles at 16 KiB, 4 at 64 KiB, 10 from
+  256 KiB). Permuted order cost little up to N = 1024 and far more beyond
+  (18.7 against 4.4 cycles at N = 2048, S = 64; 66 against 12 at 2 MiB),
+  although `page_changes_4k` shows nearly every permuted jump changing
+  page already at N = 1024, where the order cost nothing. Misses
+  stayed near zero throughout, so the miss counter did not see any of
+  this. A step can involve the branch target buffer, instruction cache or
+  TLB, decoded-op cache or fetch bandwidth; this test does not tell them
+  apart and never measures a table's capacity. Compare several spacings
+  and both orders, and other machines, before naming a mechanism.

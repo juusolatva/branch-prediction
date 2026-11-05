@@ -219,5 +219,55 @@ class ThroughputTests(unittest.TestCase):
             checker.check_structure(self.records)
 
 
+
+class WorkingSetTests(unittest.TestCase):
+    """Test 8 rejections, on the revision-6 Test 8 example."""
+
+    def setUp(self):
+        self.records = checker.load(ROOT / 'examples/i5-8350U-test8-standard.jsonl')
+        self.variants = {(v['test'], v['variant']): v for v in self.records if v['type'] == 'variant'}
+
+    def row(self, label):
+        return next(v for v in self.variants.values() if v['label'] == label)
+
+    def test_example_passes(self):
+        checker.check_structure(self.records)
+        checker.check_pair_inputs(self.records, self.variants)
+        checker.check_t8_params(self.records, self.variants)
+        checker.check_report(self.records, self.variants, ROOT / 'examples/i5-8350U-test8-standard.md')
+
+    def test_other_seed_is_caught(self):
+        self.records[0]['seed'] ^= 1
+        with self.assertRaisesRegex(checker.Failure, 'input differs from the re-emitted layout'):
+            checker.check_t8_params(self.records, self.variants)
+
+    def test_route_statistics_are_rebuilt(self):
+        for name in ('jump_bytes', 'page_changes_4k', 'generated_branches', 'mapped_bytes'):
+            with self.subTest(name=name):
+                records = copy.deepcopy(self.records)
+                variants = {(v['test'], v['variant']): v for v in records if v['type'] == 'variant'}
+                row = next(v for v in variants.values() if v['label'] == 'N=4096 S=64 P= 0 permuted')
+                row['params'][name] += 1
+                with self.assertRaisesRegex(checker.Failure, f'{name} .* construction gives'):
+                    checker.check_t8_params(records, variants)
+
+    def test_orders_must_differ(self):
+        seq = self.row('N=4096 S=64 P= 0 sequential')
+        self.row('N=4096 S=64 P= 0 permuted')['input_hash'] = seq['input_hash']
+        with self.assertRaisesRegex(checker.Failure, 'have the same input'):
+            checker.check_pair_inputs(self.records, self.variants)
+
+    def test_half_skipped_pair(self):
+        prm = self.row('N=32768 S=64 P= 0 permuted')['params']
+        prm['skipped'], prm['reason'] = 1, 2
+        with self.assertRaisesRegex(checker.Failure, 'numbered|partly skipped'):
+            checker.check_structure(self.records)
+
+    def test_test8_needs_revision_6(self):
+        self.records[0]['revision'] = 5
+        with self.assertRaisesRegex(checker.Failure, 'revision 6'):
+            checker.check_structure(self.records)
+
+
 if __name__ == '__main__':
     unittest.main()
