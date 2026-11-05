@@ -5,7 +5,9 @@ Repository context: this roadmap continues in `branch-bench-private`, created fr
 Status (2026-11-05): historical roadmap with Stages 1–3 shipped in benchmark
 revision 4. Stage 4's development-only layout foundation is complete, including native
 AArch64 and static execution in CI (2026-11-05). Test 7 (branch throughput)
-shipped in benchmark revision 5; Test 8 and Stage 5 remain proposed. Current implementation guidance is
+shipped in benchmark revision 5 and Test 8 (taken-branch working set) in
+revision 6; placement replication, front-end diagnostic groups and Stage 5
+remain proposed. Current implementation guidance is
 in README.md and AGENTS.md; do not replay historical implementation steps.
 
 The audit follow-up validates every measured checksum, enforces complete
@@ -396,7 +398,7 @@ Describe the result as correlation reach for this construction. Neither a sharp 
 
 - [x] Implement development-only checked x86-64/AArch64 code emission and independent byte/graph validation ([milestone contract and checks](docs/superpowers/plans/2026-11-01-stage4-layout-foundation.md)). This is a correctness harness, not new benchmark measurements; revision 4 and Tests 1–6 remain unchanged. Native AArch64 execution and static linking have since passed in hosted CI.
 - [x] Add branch type/density experiments with controlled conditions and dependencies: Test 7 (revision 5, [milestone contract and pilot](docs/superpowers/plans/2026-11-05-stage4-test7-throughput.md)), with the nop-fill matched control, whole-pair skips and independent re-emission in `check_export.py`. Hardware evidence is one i5-8350U pilot; AArch64 and AMD timing acceptance remain open.
-- [ ] Add working-set sweeps with matched legal jump encodings and exact termination accounting.
+- [x] Add working-set sweeps with matched legal jump encodings and exact termination accounting: Test 8 (revision 6, [contract and pilot](docs/superpowers/plans/2026-11-05-stage4-test8-working-set.md)), rel32 jumps for both orders, seeded single-visit routes rebuilt from the seed by `check_export.py`. Hardware evidence is one i5-8350U pilot; front-end events and other machines remain open.
 - [ ] Add layout replication and optional validated front-end diagnostic groups.
 - [ ] Update static release-build checks and generated-code skip paths.
 
