@@ -162,6 +162,51 @@ class ThroughputTests(unittest.TestCase):
         with self.assertRaisesRegex(checker.Failure, 'numbered|partly skipped'):
             checker.check_structure(self.records)
 
+    def skip_pair(self, kinds):
+        """The export as if the last geometry's pair of `kinds` had failed to
+        map: its rows skipped (reason 2) and numbered after the measured
+        rows, their trials and pair record gone, sequences renumbered."""
+        records = copy.deepcopy(self.records)
+        rows = [r for r in records if r['type'] == 'variant' and r['test'] == 7]
+        last = max(rows, key=lambda r: r['variant'])['params']
+        cell = (last['N'], last['placement'], last['spacing'])
+        gone = {r['variant'] for r in rows if r['params']['kind'] in kinds and
+                (r['params']['N'], r['params']['placement'], r['params']['spacing']) == cell}
+        stay = sorted(r['variant'] for r in rows if r['variant'] not in gone)
+        renumber = {old: new for new, old in enumerate(stay + sorted(gone))}
+        out = []
+        for r in records:
+            if r['type'] in ('trial', 'pair') and r['test'] == 7 and (
+                    r.get('variant') in gone or r.get('a') in gone):
+                continue
+            if r.get('test') == 7:
+                for key in ('variant', 'a', 'b'):
+                    if key in r:
+                        r[key] = renumber[r[key]]
+            if r['type'] == 'variant' and r['test'] == 7 and r['variant'] >= len(stay):
+                r.update(kernel=None, work=0)
+                r['params'].update(skipped=1, reason=2, entry=0)
+            out.append(r)
+        trials = [r for r in out if r['type'] == 'trial']
+        for seq, t in enumerate(trials):
+            t['seq'] = seq
+        pairs = [r for r in out if r['type'] == 'pair']
+        for n, pr in enumerate(pairs):
+            for t in trials:
+                if t['pair'] == pr['pair']:
+                    t['pair'] = n
+            pr['pair'] = n
+        return out
+
+    def test_one_skipped_pair_per_geometry(self):
+        for kinds in ((0, 1), (2, 3)):
+            with self.subTest(kinds=kinds):
+                records = self.skip_pair(kinds)
+                checker.check_structure(records)
+                checker.check_pairs(records)
+                variants = {(v['test'], v['variant']): v for v in records if v['type'] == 'variant'}
+                checker.check_t7_params(records, variants)
+
     def test_backend_skip_needs_a_none_backend(self):
         kernel = next(k for k in self.records if k['type'] == 'kernel' and k['id'] == 'layout_chain')
         kernel['backend'] = 'none'

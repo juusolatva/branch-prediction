@@ -55,6 +55,26 @@
 #include <sys/stat.h>
 #include <sys/utsname.h>
 
+/* ── Executable generated layouts (Test 7): little-endian Linux ELF64 ──── */
+#if defined(__linux__) && defined(__ELF__) && defined(__LP64__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && \
+    (defined(__x86_64__) || defined(__aarch64__))
+#  include <sys/mman.h>
+#  define LAYOUT_EXEC 1
+#else
+#  define LAYOUT_EXEC 0
+#endif
+/* Generated code is not instrumented; MSan must be told its result is set. */
+#if defined(__has_feature)
+#  if __has_feature(memory_sanitizer)
+#    include <sanitizer/msan_interface.h>
+#    define LAYOUT_UNPOISON(p, n) __msan_unpoison((p), (n))
+#  endif
+#endif
+#ifndef LAYOUT_UNPOISON
+#  define LAYOUT_UNPOISON(p, n) ((void)0)
+#endif
+
 /* ── Linux perf_event support (optional) ────────────────────────────────── */
 #ifdef __linux__
 #  include <sys/syscall.h>
@@ -2768,7 +2788,7 @@ static int t5_measure_all(const T5Row *t, int n, ReportRow *rows, Work *works, i
         w->count = (u64)r->cell.n * r->cell.blocks * r->passes;
         w->unit = "branch";
         row->work = w;
-        if (i != db32) {
+        if (i != db32 || ref < 0) {
             if (!measure_t5_row(r, row)) return 0;
             continue;
         }
@@ -3232,14 +3252,6 @@ static void run_test6(FILE *report)
  *  .github/scripts/check_layout.py decodes its dumps independently.
  *
  * ═══════════════════════════════════════════════════════════════════════════ */
-#if defined(__linux__) && defined(__ELF__) && defined(__LP64__) && \
-    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && \
-    (defined(__x86_64__) || defined(__aarch64__))
-#  include <sys/mman.h>
-#  define LAYOUT_EXEC 1
-#else
-#  define LAYOUT_EXEC 0
-#endif
 #ifndef LAYOUT_MMAP
 #  define LAYOUT_MMAP mmap
 #  define LAYOUT_MPROTECT mprotect
@@ -3325,8 +3337,9 @@ static LayoutStatus layout_branch(u8 *data, int arch, size_t at, size_t target, 
         const int64_t limit = (int64_t)1 << (bits - 1);
         if (delta % 4 || delta / 4 < -limit || delta / 4 >= limit) return LAYOUT_RANGE;
         const uint32_t imm = (uint32_t)(delta / 4) & (((uint32_t)1 << bits) - 1);
-        const uint32_t code = kind == LAYOUT_JUMP ? 0x14000000u | imm :
-                              0x54000000u | (imm << 5) | (kind == LAYOUT_TAKEN ? 0 : 1);
+        const uint32_t cond = kind == LAYOUT_TAKEN ? 0 : 1;   /* B.EQ or B.NE */
+        uint32_t code = 0x54000000u | (imm << 5) | cond;
+        if (kind == LAYOUT_JUMP) code = 0x14000000u | imm;
         layout_put32(data + at, code);
     }
     return LAYOUT_OK;
@@ -3428,31 +3441,43 @@ static LayoutStatus layout_emit(const LayoutSpec *s, const size_t *order,
 
 /* Restricted decoder: separate from the encoder, including signed offsets.
  * No arbitrary instruction can reach execution through this validator. */
+/* An x86 site's rel32 field and the address it is relative to, or 0 if
+ * its opcode is not the kind's. */
+static int layout_x86_field(const u8 *data, size_t at, int kind, uint32_t *raw, size_t *origin)
+{
+    const size_t length = kind == LAYOUT_JUMP ? 5 : 6;
+    if (kind == LAYOUT_JUMP && data[at] != 0xe9) return 0;
+    if (kind != LAYOUT_JUMP &&
+        (data[at] != 0x0f || data[at + 1] != (kind == LAYOUT_TAKEN ? 0x84 : 0x85))) return 0;
+    *raw = layout_get32(data + at + length - 4);
+    *origin = at + length;
+    return 1;
+}
+
+/* An A64 B or B.cond's immediate and its width, or 0 if the instruction
+ * is not the kind's. */
+static int layout_arm_field(uint32_t code, int kind, uint32_t *raw, unsigned *bits)
+{
+    if (kind == LAYOUT_JUMP) {
+        *raw = code & 0x03ffffffu;
+        *bits = 26;
+        return (code & 0xfc000000u) == 0x14000000u;
+    }
+    *raw = (code >> 5) & 0x7ffffu;
+    *bits = 19;
+    return (code & 0xff00001fu) == (kind == LAYOUT_TAKEN ? 0x54000000u : 0x54000001u);
+}
+
 static size_t layout_target(const u8 *data, int arch, size_t at, int kind)
 {
-    uint32_t raw;
-    unsigned bits;
-    size_t origin;
-    if (arch == LAYOUT_X86) {
-        const size_t length = kind == LAYOUT_JUMP ? 5 : 6;
-        if (kind == LAYOUT_JUMP) { if (data[at] != 0xe9) return SIZE_MAX; }
-        else if (data[at] != 0x0f || data[at + 1] != (kind == LAYOUT_TAKEN ? 0x84 : 0x85)) return SIZE_MAX;
-        raw = layout_get32(data + at + length - 4);
-        bits = 32;
-        origin = at + length;
-    } else {
-        const uint32_t code = layout_get32(data + at);
-        if (kind == LAYOUT_JUMP) {
-            if ((code & 0xfc000000u) != 0x14000000u) return SIZE_MAX;
-            raw = code & 0x03ffffffu; bits = 26;
-        } else {
-            if ((code & 0xff00001fu) != (kind == LAYOUT_TAKEN ? 0x54000000u : 0x54000001u)) return SIZE_MAX;
-            raw = (code >> 5) & 0x7ffffu; bits = 19;
-        }
-        origin = at;
-    }
-    const int64_t signed_value = (raw & ((uint32_t)1 << (bits - 1))) ?
-        (int64_t)raw - ((int64_t)1 << bits) : (int64_t)raw;
+    uint32_t raw = 0;
+    unsigned bits = 32;
+    size_t origin = at;
+    const int ok = arch == LAYOUT_X86 ? layout_x86_field(data, at, kind, &raw, &origin) :
+                   layout_arm_field(layout_get32(data + at), kind, &raw, &bits);
+    if (!ok) return SIZE_MAX;
+    int64_t signed_value = (int64_t)raw;
+    if (raw & ((uint32_t)1 << (bits - 1))) signed_value -= (int64_t)1 << bits;
     const int64_t target = (int64_t)origin + signed_value * (arch == LAYOUT_ARM ? 4 : 1);
     return target < 0 || target > LAYOUT_MAX_BYTES ? SIZE_MAX : (size_t)target;
 }
@@ -3507,6 +3532,24 @@ static int layout_valid_ends(const LayoutSpec *s, const LayoutInfo *g, const u8 
     return layout_target(data, s->arch, g->tail + 12, LAYOUT_JUMP) == g->setup;
 }
 
+/* Follows one site of the route from `at`: its next address, or SIZE_MAX
+ * if `at` is no unvisited site, the site's bytes or padding differ, or a
+ * fall-through kind does not fall through. */
+static size_t layout_step(const LayoutSpec *s, const LayoutInfo *g, const u8 *data,
+                          u8 *seen, size_t at)
+{
+    if (at < g->nodes_offset || at >= g->tail || (at - g->nodes_offset) % s->spacing) return SIZE_MAX;
+    const size_t node = (at - g->nodes_offset) / s->spacing;
+    if (seen[node]) return SIZE_MAX;
+    seen[node] = 1;
+    const size_t length = layout_site_length(s->arch, s->kind);
+    if (!layout_padding(data, at + length, at + s->spacing, s->arch)) return SIZE_MAX;
+    if (s->kind == LAYOUT_FILL) return layout_fill_target(data, s->arch, at, s->spacing);
+    const size_t target = layout_target(data, s->arch, at, s->kind);
+    if (s->kind == LAYOUT_NOT_TAKEN && target != at + s->spacing) return SIZE_MAX;
+    return target;
+}
+
 static LayoutStatus layout_validate(const LayoutSpec *s, const u8 *data, size_t bytes)
 {
     LayoutInfo g;
@@ -3515,23 +3558,13 @@ static LayoutStatus layout_validate(const LayoutSpec *s, const u8 *data, size_t 
     if (!data || bytes != g.bytes || !layout_valid_ends(s, &g, data)) return LAYOUT_BYTES;
     u8 *seen = calloc(s->nodes, 1);
     if (!seen) return LAYOUT_MEMORY;
+    /* N steps must visit N sites and end at the closure; a failed step,
+     * or reaching the closure early, leaves at != g.tail. */
     size_t at = g.nodes_offset;
-    status = LAYOUT_BYTES;
-    for (size_t step = 0; step < s->nodes; step++) {
-        if (at < g.nodes_offset || at >= g.tail || (at - g.nodes_offset) % s->spacing) break;
-        const size_t node = (at - g.nodes_offset) / s->spacing;
-        if (seen[node]) break;
-        seen[node] = 1;
-        const size_t length = layout_site_length(s->arch, s->kind);
-        const size_t target = s->kind == LAYOUT_FILL ? layout_fill_target(data, s->arch, at, s->spacing) :
-                              layout_target(data, s->arch, at, s->kind);
-        if (!layout_padding(data, at + length, at + s->spacing, s->arch)) break;
-        if ((s->kind == LAYOUT_NOT_TAKEN || s->kind == LAYOUT_FILL) && target != at + s->spacing) break;
-        at = target;
-        if (step + 1 == s->nodes && at == g.tail) status = LAYOUT_OK;
-    }
+    for (size_t step = 0; step < s->nodes && at != SIZE_MAX; step++)
+        at = layout_step(s, &g, data, seen, at);
     free(seen);
-    return status;
+    return at == g.tail ? LAYOUT_OK : LAYOUT_BYTES;
 }
 
 /* Site executions (*tested) and generated-code branches per call.  The
@@ -3682,6 +3715,8 @@ typedef struct {
     LayoutInfo    info;
     u8           *code;
     LayoutMapping map;
+    ReportRow    *row;     /* its report row, for measured rows */
+    Work         *work;
 } T7Row;
 
 static int t7_count(const T7Profile *p)
@@ -3692,21 +3727,21 @@ static int t7_count(const T7Profile *p)
 /* The profile's rows in grid order (N, then P, then S, then kind). */
 static int t7_rows(const T7Profile *p, T7Row *rows)
 {
-    int k = 0;
-    for (int a = 0; a < p->nn; a++)
-        for (int b = 0; b < p->np; b++)
-            for (int c = 0; c < p->ns; c++)
-                for (int kind = 0; kind < T7_KINDS; kind++) {
-                    T7Row *r = &rows[k++];
-                    memset(r, 0, sizeof *r);
-                    r->spec.arch = T7_ARCH;
-                    r->spec.kind = kind;
-                    r->spec.nodes = p->n[a];
-                    r->spec.spacing = p->s[c];
-                    r->spec.placement = p->p[b];
-                    r->traversals = p->budget / p->n[a];
-                }
-    return k;
+    const int n = t7_count(p);
+    for (int k = 0; k < n; k++) {
+        const int c = (k / T7_KINDS) % p->ns;
+        const int b = (k / (T7_KINDS * p->ns)) % p->np;
+        const int a = k / (T7_KINDS * p->ns * p->np);
+        T7Row *r = &rows[k];
+        memset(r, 0, sizeof *r);
+        r->spec.arch = T7_ARCH;
+        r->spec.kind = k % T7_KINDS;
+        r->spec.nodes = p->n[a];
+        r->spec.spacing = p->s[c];
+        r->spec.placement = p->p[b];
+        r->traversals = p->budget / p->n[a];
+    }
+    return n;
 }
 
 /* Instructions of [at, at + len) that cross or end on a `line`-byte
@@ -3795,7 +3830,8 @@ static void t7_prepare_all(T7Row *t, int n)
         const int reason = a->skip ? a->skip : b->skip;
         layout_unmap(&a->map);
         layout_unmap(&b->map);
-        a->skip = b->skip = reason;
+        a->skip = reason;
+        b->skip = reason;
     }
 }
 
@@ -3853,15 +3889,6 @@ static void t7_params(const T7Row *r)
     log_param(v, "reason", (u64)r->skip);
 }
 
-#if defined(__has_feature)
-#  if __has_feature(memory_sanitizer)
-#    include <sanitizer/msan_interface.h>
-#    define LAYOUT_UNPOISON(p, n) __msan_unpoison((p), (n))
-#  endif
-#endif
-#ifndef LAYOUT_UNPOISON
-#  define LAYOUT_UNPOISON(p, n) ((void)0)
-#endif
 #if defined(__clang__)
 /* Clang's -fsanitize=function reads a signature before indirect callees,
  * which generated code does not have. */
@@ -3893,15 +3920,15 @@ static void t7_label(const T7Row *r, char *buf, size_t n)
 }
 
 /* Measures the pair a → b (jump → taken, fill → not-taken) of one geometry. */
-static int t7_measure_pair(const T7Row *a, const T7Row *b, ReportRow *rows, Work *works)
+static int t7_measure_pair(const T7Row *a, const T7Row *b)
 {
-    ReportRow *ra = &rows[a->variant];
-    ReportRow *rb = &rows[b->variant];
-    works[a->variant].count = (u64)a->spec.nodes * a->traversals;
-    works[a->variant].unit = "site";
-    works[b->variant] = works[a->variant];
-    ra->work = &works[a->variant];
-    rb->work = &works[b->variant];
+    ReportRow *ra = a->row;
+    ReportRow *rb = b->row;
+    a->work->count = (u64)a->spec.nodes * a->traversals;
+    a->work->unit = "site";
+    *b->work = *a->work;
+    ra->work = a->work;
+    rb->work = b->work;
     int pair = -1;
     MEASURE_PAIR(ra->r, a->variant, layout_chain(&a->map, a->traversals),
                  rb->r, b->variant, layout_chain(&b->map, b->traversals), pair);
@@ -3919,7 +3946,7 @@ static void t7_cell(char *buf, size_t n, int has, u64 num, u64 den)
 
 /* The throughput table: per measured row, cycles per site and sites per
  * cycle of its median trial. */
-static void t7_curve(FILE *report, const T7Row *t, int n, const ReportRow *rows, int measured)
+static void t7_curve(FILE *report, const T7Row *t, int n)
 {
     printf("\n  Throughput by layout:\n  %-30s %-9s %5s %3s %3s %10s %12s %12s\n",
            "Variant", "Kind", "N", "S", "P", "Code bytes", "Cycles/site", "Sites/cycle");
@@ -3929,8 +3956,8 @@ static void t7_curve(FILE *report, const T7Row *t, int n, const ReportRow *rows,
                         "|---|---|---:|---:|---:|---:|---:|---:|\n");
     for (int i = 0; i < n; i++) {
         const T7Row *r = &t[i];
-        if (r->skip != T7_MEASURED || r->variant < 0 || r->variant >= measured) continue;
-        const ReportRow *row = &rows[r->variant];
+        if (r->skip != T7_MEASURED || !r->row) continue;
+        const ReportRow *row = r->row;
         const int has = result_has(&row->r, CTR_CYCLES);
         const u64 cycles = row->r.counts[CTR_CYCLES];
         const u64 sites = row->work->count;
@@ -4012,15 +4039,19 @@ static void run_test7(FILE *report)
     Work *works = calloc((size_t)(measured ? measured : 1), sizeof *works);
     int *pairs = calloc((size_t)n / 2 + 1, sizeof *pairs);
     if (!rows || !works || !pairs) { perror("calloc"); exit(1); }
+    int next = 0;   /* measured rows are variants 0, 1, ... in grid order */
     for (int i = 0; i < n; i++) {
         t7_label(&t[i], t7_labels[i], sizeof t7_labels[i]);
-        const int v = t[i].variant;
-        if (t[i].skip == T7_MEASURED && v >= 0 && v < measured) rows[v].label = t7_labels[i];
+        if (t[i].skip != T7_MEASURED) continue;
+        t[i].row = &rows[next];
+        t[i].work = &works[next];
+        t[i].row->label = t7_labels[i];
+        next++;
     }
     for (int k = 0; 2 * k < n; k++) {
         const T7Row *a = &t[(k / 2) * T7_KINDS + t7_pair_a[k % 2]];
         const T7Row *b = &t[(k / 2) * T7_KINDS + t7_pair_b[k % 2]];
-        pairs[k] = a->skip == T7_MEASURED ? t7_measure_pair(a, b, rows, works) : -1;
+        pairs[k] = a->skip == T7_MEASURED ? t7_measure_pair(a, b) : -1;
     }
     for (int i = 0; i < n; i++)
         if (t[i].skip == T7_MEASURED) t7_params(&t[i]);
@@ -4037,7 +4068,7 @@ static void run_test7(FILE *report)
         snprintf(t7_ratio_console[k], sizeof t7_ratio_console[k], "  %.47s: ", t7_ratio_md[k]);
         emit_pair_ratio(report, t7_ratio_console[k], t7_ratio_md[k], pairs[k], "");
     }
-    if (measured) t7_curve(report, t, n, rows, measured);
+    if (measured) t7_curve(report, t, n);
     t7_notes(report);
     t7_release(t, n);
     free(t);

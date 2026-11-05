@@ -231,8 +231,10 @@ def check_structure(records):
             for cell, v in ids.items():
                 if variants[(7, v)]['params']['skipped']:
                     skipped.add((7, v))
+            # Each pair is measured or skipped on its own (t7_variant_ids()
+            # checks that both members agree), so test its own control row.
             t7_pairs = [(ids[c[:3] + (a,)], ids[c[:3] + (b,)]) for c in ids if c[3] == 0
-                        for a, b in T7_PAIRS if (7, ids[c]) not in skipped]
+                        for a, b in T7_PAIRS if (7, ids[c[:3] + (a,)]) not in skipped]
         members = {1: [(0, 1)], 2: [(3*b+a, 3*b+2) for b in range(5) for a in (0, 1)],
                    3: [(2*i, 2*i+1) for i in range(7)], 4: [(0, 2), (0, 1), (2, 3)],
                    5: [(next(i for i, r in enumerate(grid5) if r[4] == 3 and r[1] == 32),
