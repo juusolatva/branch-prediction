@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Helpers for placement-ab.sh: kernel placement signatures, normalized
+kernel disassembly and the analysis of a same-session placement A/B.
+
+Usage:
+  placement_ab.py signature MANIFEST     line offsets (link address % 64)
+  placement_ab.py kernels BINARY         kernel instructions without
+                                         addresses, displacements or padding
+  placement_ab.py analyze DIRECTORY      Markdown summary of the runs, and
+                                         DIRECTORY/analysis.json
+
+The runs are DIRECTORY/round-R-pad-P.jsonl with matching .code.json
+manifests. Every metric is taken per run, so each placement has one value
+per round; a placement difference is "separated" when the placements'
+ranges over the rounds do not overlap and their midpoints differ by at
+least MIN_CHANGE. Standard library only; OBJDUMP
+selects a cross objdump.
+"""
+import collections
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+# Kernels of Tests 1-6 (Test 3's leaves are summarized by leaf_0).
+KERNELS = ('sum_threshold', 'count_decisions', 'dispatch_indexed', 'leaf_0', 'sum_branchless',
+           'pattern_sites_1', 'loop_exit', 'loop_exit_body2')
+RUN_NAME = re.compile(r'round-(\d+)-pad-(\d+)$')
+# Smallest change between two placements' midpoints that counts, even when
+# their ranges are disjoint; the 2026-11-05 placement effects were 9-33%.
+MIN_CHANGE = 0.02
+
+
+def signature(manifest):
+    symbols = {s['kernel']: s['link_address'] for s in manifest['symbols']}
+    return ' '.join(f'{k}={symbols[k] % 64}' for k in KERNELS if k in symbols)
+
+
+def kernels(binary):
+    """Kernel instructions, with everything a whole-text shift may change
+    removed: addresses, branch targets, PC-relative displacements, and the
+    assembler's JCC padding (nops and redundant segment prefixes)."""
+    names = '|'.join(re.escape(k) for k in KERNELS if k != 'leaf_0')
+    names += r'|pattern_sites_\d+|leaf_\d+'
+    dump = subprocess.check_output([os.environ.get('OBJDUMP', 'objdump'), '-d', '--no-show-raw-insn',
+                                    binary], text=True)
+    out, inside = [], False
+    for line in dump.splitlines():
+        header = re.match(r'^[0-9a-f]+ <([^>]+)>:$', line)
+        if header:
+            inside = re.fullmatch(rf'({names})(\.[^>]*)?', header.group(1)) is not None
+            if inside:
+                out.append(header.group(1) + ':')
+            continue
+        if not inside or not re.match(r'^\s*[0-9a-f]+:\s', line):
+            continue
+        insn = re.sub(r'^\s*[0-9a-f]+:\s*', '', line)
+        insn = re.sub(r'\s+(#|//).*$', '', insn)                  # objdump comments
+        insn = re.sub(r'\b(cs|ds)\s+', '', insn)                  # JCC padding prefixes
+        if re.fullmatch(r'(data16\s+)*(nop[wl]?|xchg\s+%ax,%ax)\b.*', insn):
+            continue
+        insn = re.sub(r'\b[0-9a-f]+ <[^>]+>', 'ADDR', insn)       # branch/adrp targets
+        insn = re.sub(r'-?0x[0-9a-f]+\(%rip\)', 'DISP(%rip)', insn)
+        out.append(insn.strip())
+    if not out:
+        raise SystemExit(f'{binary}: no kernels found')
+    return '\n'.join(out) + '\n'
+
+
+def spread(values):
+    values = sorted(values)
+    return {'min': values[0], 'max': values[-1], 'n': len(values)}
+
+
+def load_run(path):
+    rows = [json.loads(line) for line in path.open()]
+    meta = rows[0]
+    variants = {(v['test'], v['variant']): v for v in rows if v['type'] == 'variant'}
+    trials = collections.defaultdict(list)
+    for t in rows:
+        if t['type'] == 'trial':
+            trials[t['test'], t['variant']].append(t)
+    metrics = {}
+    for p in rows:
+        if p['type'] != 'pair':
+            continue
+        label = f"T{p['test']} {p['ratio_label']}"
+        metrics[f'ratio: {label}'] = p['slowdown']
+        if p['effective_cost'] is not None and p['cost_status'] == 'resolved':
+            metrics[f'cost: {label}'] = p['effective_cost']
+    for key, ts in trials.items():
+        rep = sorted(ts, key=lambda t: t['time_ms'])[(len(ts) - 1) // 2]
+        v = variants[key]
+        cycles = (rep.get('counts') or {}).get('cycles')
+        if cycles is not None and rep.get('perf_status') == 'ok':
+            metrics[f"cycles/item: T{key[0]} {v['kernel']} {v['label'].strip()}"] = cycles / v['work']
+    return meta, metrics
+
+
+def analyze(directory):
+    directory = Path(directory)
+    placements = {}  # pad -> signature
+    shifts = {}  # pad -> sum_threshold link address
+    values = collections.defaultdict(lambda: collections.defaultdict(list))
+    metas = []
+    for path in sorted(directory.glob('round-*-pad-*.jsonl')):
+        match = RUN_NAME.fullmatch(path.stem)
+        if not match:
+            continue
+        pad = int(match.group(2))
+        manifest = json.loads(path.with_suffix('.code.json').read_text())
+        placements.setdefault(pad, signature(manifest))
+        shifts.setdefault(pad, next(s['link_address'] for s in manifest['symbols']
+                                    if s['kernel'] == 'sum_threshold'))
+        if placements[pad] != signature(manifest):
+            raise SystemExit(f'{path.name}: placement differs from other runs of pad {pad}')
+        meta, metrics = load_run(path)
+        if not meta.get('results_ok'):
+            raise SystemExit(f'{path.name}: results_ok is false')
+        metas.append(meta)
+        for name, value in metrics.items():
+            values[name][pad].append(value)
+    if not placements:
+        raise SystemExit(f'{directory}: no round-R-pad-P.jsonl runs')
+    pads = sorted(placements)
+    pairs = [(a, b) for i, a in enumerate(pads) for b in pads[i + 1:]]
+    rows = []
+    for name, by_pad in sorted(values.items()):
+        if set(by_pad) != set(pads):
+            continue
+        ranges = {pad: spread(by_pad[pad]) for pad in pads}
+        mid = {pad: (r['min'] + r['max']) / 2 for pad, r in ranges.items()}
+        separated = [(a, b) for a, b in pairs
+                     if (ranges[a]['max'] < ranges[b]['min'] or ranges[b]['max'] < ranges[a]['min'])
+                     and abs(mid[a] - mid[b]) >= MIN_CHANGE * min(abs(mid[a]), abs(mid[b]))]
+        moved = [(a, b) for a, b in pairs if placements[a] != placements[b]]
+        if any(placements[a] == placements[b] for a, b in separated):
+            verdict = 'same-offset pair separated'
+        elif separated and len(separated) == len(moved):
+            verdict = 'line offset'
+        elif separated:
+            verdict = 'partial'
+        else:
+            verdict = 'none'
+        mids = list(mid.values())
+        within = max((r['max'] - r['min']) / ((r['max'] + r['min']) / 2)
+                     for r in ranges.values() if r['max'] + r['min'])
+        between = (max(mids) - min(mids)) / min(mids) if min(mids) else 0.0
+        rows.append(dict(metric=name, ranges=ranges, separated=separated, verdict=verdict,
+                         within_fraction=within, between_fraction=between))
+    rounds = sorted({int(RUN_NAME.fullmatch(p.stem).group(1))
+                     for p in directory.glob('round-*-pad-*.jsonl') if RUN_NAME.fullmatch(p.stem)})
+    summary = dict(host=metas[0].get('cpu'), compiler=metas[0].get('compiler'),
+                   commit=metas[0].get('commit'), rounds=len(rounds), runs=len(metas),
+                   placements={str(p): placements[p] for p in pads},
+                   shift_bytes={str(p): shifts[p] - shifts[pads[0]] for p in pads},
+                   min_change=MIN_CHANGE, metrics=rows)
+    (directory / 'analysis.json').write_text(json.dumps(summary, indent=2) + '\n')
+
+    print(f"# Placement A/B: {summary['host']}\n")
+    print(f"{summary['runs']} runs, {summary['rounds']} rounds, compiler {summary['compiler']}, "
+          f"commit {summary['commit']}.\n")
+    print('| Pad (bytes) | Shift (bytes) | Kernel line offsets (link address % 64) |\n'
+          '| ---: | ---: | --- |')
+    for pad in pads:
+        print(f"| {pad} | {summary['shift_bytes'][str(pad)]} | {placements[pad]} |")
+    for pad in pads:
+        same = [p for p in pads if p > pad and placements[p] == placements[pad]]
+        if same and all(placements[q] != placements[pad] for q in pads if q < pad):
+            print(f'\nPad {pad} and pad(s) {", ".join(map(str, same))} share line offsets at '
+                  'other absolute addresses (controls).')
+    order = {'line offset': 0, 'partial': 1, 'same-offset pair separated': 2}
+    shown = sorted((r for r in rows if r['verdict'] != 'none'),
+                   key=lambda r: (order[r['verdict']], -r['between_fraction']))
+    print('\nMetrics with a separated pair of placements (ranges over the rounds disjoint, '
+          f'midpoints at least {100 * MIN_CHANGE:.0f}% apart). '
+          '"line offset": every pair with different offsets separated and no pair with equal '
+          'offsets; "partial": only some pairs with different offsets; "same-offset pair '
+          'separated": absolute address beyond the line offset, or drift.\n')
+    header = ' | '.join(f'pad {p}' for p in pads)
+    print(f'| Metric | {header} | Separated pairs | Verdict | Between | Within |\n| --- |'
+          + ' ---: |' * len(pads) + ' --- | --- | ---: | ---: |')
+    for r in shown:
+        cells = ' | '.join(f"{r['ranges'][p]['min']:.3f}–{r['ranges'][p]['max']:.3f}" for p in pads)
+        pairs_text = ', '.join(f'{a}/{b}' for a, b in r['separated'])
+        print(f"| {r['metric']} | {cells} | {pairs_text} | {r['verdict']} | "
+              f"{100 * r['between_fraction']:.1f}% | {100 * r['within_fraction']:.1f}% |")
+    if not shown:
+        print('| (none) |' + ' |' * (len(pads) + 4))
+    counts = collections.Counter(r['verdict'] for r in rows)
+    print(f"\nOf {len(rows)} metrics: {counts['line offset']} line offset, {counts['partial']} "
+          f"partial, {counts['same-offset pair separated']} same-offset pair separated, "
+          f"{counts['none']} none. Between: spread of the placement midpoints over the smallest; "
+          'Within: the largest range over its midpoint within one placement. With few rounds a '
+          'separated metric is a candidate, not a proof: confirm it with more rounds or on a '
+          'second day.')
+
+
+def main():
+    if len(sys.argv) != 3 or sys.argv[1] not in ('signature', 'kernels', 'analyze'):
+        print(__doc__, file=sys.stderr)
+        return 2
+    command, argument = sys.argv[1:]
+    if command == 'signature':
+        print(signature(json.loads(Path(argument).read_text())))
+    elif command == 'kernels':
+        sys.stdout.write(kernels(argument))
+    else:
+        analyze(argument)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
