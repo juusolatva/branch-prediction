@@ -10,4 +10,5 @@ build_wrapper_output/
 
 # Raw hardware evidence stays local; derived analyses live under docs/.
 /hardware-evidence-*.tar.gz
+/hardware-evidence-*.tar.gz.sha256
 /hardware-evidence-*/
