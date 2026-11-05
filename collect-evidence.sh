@@ -35,6 +35,15 @@ for tool in gcc python3 git objdump nm readelf; do
 done
 
 cpu=${CPU:-$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')}
+# branch_bench continues unpinned when it cannot pin, so reject a CPU outside
+# this process's affinity mask (offline or disallowed) before any run.
+if ! python3 -c 'import os, sys
+c = sys.argv[1]
+sys.exit(0 if c.isdigit() and int(c) in os.sched_getaffinity(0) else 1)' "$cpu"; then
+    echo "CPU=$cpu is not in the allowed CPU set:" \
+         "$(python3 -c 'import os; print(sorted(os.sched_getaffinity(0)))')" >&2
+    exit 1
+fi
 
 paranoid=$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null || echo unknown)
 if [ "$paranoid" = unknown ] || [ "$paranoid" -gt 2 ]; then
@@ -93,6 +102,16 @@ run() {  # name, benchmark arguments...
         echo "FAILED: check_export.py on $base (see $base.check.txt)" >&2
         failed=1
     fi
+    # check_export.py does not check affinity; the run must have been pinned.
+    if ! python3 -c 'import json, sys
+with open(sys.argv[1]) as f:
+    a = json.loads(f.readline()).get("affinity") or {}
+ok = a.get("status") == "pinned" and a.get("requested") == int(sys.argv[2])
+print("affinity:", a)
+sys.exit(0 if ok else 1)' "$base.jsonl" "$cpu" >>"$base.check.txt" 2>&1; then
+        echo "FAILED: $base did not run pinned to CPU $cpu (see $base.check.txt)" >&2
+        failed=1
+    fi
 }
 
 for seed in $seeds; do
@@ -105,7 +124,19 @@ for seed in $seeds; do
 done
 
 # Static checks on every distinct binary (run.sh rebuilds before each run).
-for bin in $(sha256sum "$out"/*.binary 2>/dev/null | sort -u -k1,1 | awk '{print $2}'); do
+# Failed runs copy no binary; with none at all, the archive is still written.
+shopt -s nullglob
+binaries=("$out"/*.binary)
+shopt -u nullglob
+if [ ${#binaries[@]} -eq 0 ]; then
+    echo "FAILED: no run produced a binary" >&2
+    failed=1
+    distinct=()
+else
+    sha256sum "${binaries[@]}" >"$out/binaries.sha256"
+    mapfile -t distinct < <(sort -u -k1,1 "$out/binaries.sha256" | awk '{print $2}')
+fi
+for bin in "${distinct[@]}"; do
     name=$(basename "$bin" .binary)
     case $arch in
         x86_64|aarch64)
@@ -125,7 +156,6 @@ for bin in $(sha256sum "$out"/*.binary 2>/dev/null | sort -u -k1,1 | awk '{print
         fi
     fi
 done
-sha256sum "$out"/*.binary >"$out/binaries.sha256"
 
 tar -czf "$out.tar.gz" "$out"
 sha256sum "$out.tar.gz" >"$out.tar.gz.sha256"
