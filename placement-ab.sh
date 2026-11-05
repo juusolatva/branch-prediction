@@ -20,7 +20,8 @@
 # Usage: ./placement-ab.sh
 # Environment overrides:
 #   CPU=N             CPU to pin to (default: the lowest allowed CPU)
-#   ROUNDS=N          rounds; each runs every build once (default: 3)
+#   ROUNDS=N          rounds; each runs every build once (default: one
+#                     full Williams design, n rounds for n builds, 2n if n is odd)
 #   TRIALS=N          trials per comparison (default: 6)
 #   TESTS="1 2 3 4"   tests to run (default: Tests 1-4)
 #   PADS="0 4 ..."    candidate pads in bytes (default: 0 4 8 ... 60)
@@ -31,7 +32,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-rounds=${ROUNDS:-3}
+rounds=${ROUNDS:-}
 trials=${TRIALS:-6}
 tests=${TESTS:-"1 2 3 4"}
 pads=${PADS:-"$(seq -s ' ' 0 4 60)"}
@@ -39,7 +40,7 @@ max_placements=${MAX_PLACEMENTS:-3}
 control=${CONTROL:-1}
 arch=$(uname -m)
 
-for n in "$rounds" "$trials" "$max_placements" $pads; do
+for n in ${rounds:-1} "$trials" "$max_placements" $pads; do
     case $n in ''|*[!0-9]*) echo "not a non-negative integer: '$n'" >&2; exit 1 ;; esac
 done
 [ "${pads%% *}" = 0 ] || { echo "PADS must start with 0 (the ordinary build)" >&2; exit 1; }
@@ -130,14 +131,16 @@ for pad in $pads; do
     kept+=("$pad")
     echo "pad $pad: $sig"
 done
+# The control shares pad 0's offsets, so check before adding it.
+if [ ${#kept[@]} -lt 2 ]; then
+    echo "FAILED: the pads gave only one line-offset placement; try other PADS" \
+         "or a larger MAX_PLACEMENTS" >&2
+    exit 1
+fi
 if [ "$control" = 1 ] && [[ " ${kept[*]} " != *" 64 "* ]]; then
     build 64
     kept+=(64)
     echo "pad 64 (control): $(cat "$out/build/pad-64.signature")"
-fi
-if [ ${#kept[@]} -lt 2 ]; then
-    echo "FAILED: the pads gave only one placement; try other PADS" >&2
-    exit 1
 fi
 
 failed=0
@@ -189,17 +192,17 @@ sys.exit(0 if ok else 1)' "$base.jsonl" "$cpu" >>"$base.check.txt" 2>&1; then
     fi
 }
 
-# Rotate the order every round and reverse it every other round, so no build
-# always runs first, last or after the same neighbour.
+# A Williams design: every build runs once in every position and directly
+# after every other build equally often, so warm-up and drift cannot follow
+# one placement. A full design is n rounds for n builds, 2n for odd n.
 count=${#kept[@]}
+rounds=${rounds:-$((count % 2 ? 2 * count : count))}
+[ "$rounds" -ge 1 ] || { echo "ROUNDS must be at least 1" >&2; exit 1; }
+echo "rounds=$rounds builds=${kept[*]}" >>"$out/environment.txt"
+mapfile -t schedule < <(python3 "$helper" order "$count" "$rounds")
 for ((r = 1; r <= rounds; r++)); do
-    order=()
-    for ((i = 0; i < count; i++)); do order+=("${kept[(i + r - 1) % count]}"); done
-    if ((r % 2 == 0)); then
-        for ((i = count - 1; i >= 0; i--)); do run "$r" "${order[i]}"; done
-    else
-        for pad in "${order[@]}"; do run "$r" "$pad"; done
-    fi
+    read -r -a order <<<"${schedule[r - 1]}"
+    for i in "${order[@]}"; do run "$r" "${kept[i]}"; done
 done
 
 if [ "$failed" -eq 0 ]; then

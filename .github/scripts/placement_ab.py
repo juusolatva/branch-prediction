@@ -6,6 +6,8 @@ Usage:
   placement_ab.py signature MANIFEST     line offsets (link address % 64)
   placement_ab.py kernels BINARY         kernel instructions without
                                          addresses, displacements or padding
+  placement_ab.py order BUILDS ROUNDS    run order, one line of build
+                                         indices per round (Williams design)
   placement_ab.py analyze DIRECTORY      Markdown summary of the runs, and
                                          DIRECTORY/analysis.json
 
@@ -13,7 +15,8 @@ The runs are DIRECTORY/round-R-pad-P.jsonl with matching .code.json
 manifests. Every metric is taken per run, so each placement has one value
 per round; a placement difference is "separated" when the placements'
 ranges over the rounds do not overlap and their midpoints differ by at
-least MIN_CHANGE. Standard library only; OBJDUMP
+least MIN_CHANGE. A metric missing from any run (an unresolved effective cost,
+a representative trial without cycles) is "incomplete" and gets no verdict. Standard library only; OBJDUMP
 selects a cross objdump.
 """
 import collections
@@ -69,6 +72,32 @@ def kernels(binary):
     return '\n'.join(out) + '\n'
 
 
+def williams(n):
+    """Williams design: every build once in every position, and every build
+    directly after every other equally often (n rows for even n, 2n for odd)."""
+    first, low, high = [0], 1, n - 1
+    while len(first) < n:
+        first.append(low)
+        low += 1
+        if len(first) < n:
+            first.append(high)
+            high -= 1
+    rows = [[(x + r) % n for x in first] for r in range(n)]
+    return rows + [row[::-1] for row in rows] if n % 2 else rows
+
+
+def order(builds, rounds):
+    design = williams(builds)
+    for r in range(rounds):
+        print(' '.join(map(str, design[r % len(design)])))
+    if rounds % builds:
+        print(f'warning: {rounds} rounds do not give every build every position '
+              f'equally often (use a multiple of {builds})', file=sys.stderr)
+    elif rounds % len(design):
+        print(f'warning: {rounds} rounds balance positions but not which build follows '
+              f'which (use a multiple of {len(design)})', file=sys.stderr)
+
+
 def spread(values):
     values = sorted(values)
     return {'min': values[0], 'max': values[-1], 'n': len(values)}
@@ -103,13 +132,15 @@ def analyze(directory):
     directory = Path(directory)
     placements = {}  # pad -> signature
     shifts = {}  # pad -> sum_threshold link address
-    values = collections.defaultdict(lambda: collections.defaultdict(list))
+    values = collections.defaultdict(lambda: collections.defaultdict(dict))  # metric, pad, round
+    runs_by_pad = collections.defaultdict(set)
     metas = []
     for path in sorted(directory.glob('round-*-pad-*.jsonl')):
         match = RUN_NAME.fullmatch(path.stem)
         if not match:
             continue
-        pad = int(match.group(2))
+        round_, pad = int(match.group(1)), int(match.group(2))
+        runs_by_pad[pad].add(round_)
         manifest = json.loads(path.with_suffix('.code.json').read_text())
         placements.setdefault(pad, signature(manifest))
         shifts.setdefault(pad, next(s['link_address'] for s in manifest['symbols']
@@ -121,16 +152,19 @@ def analyze(directory):
             raise SystemExit(f'{path.name}: results_ok is false')
         metas.append(meta)
         for name, value in metrics.items():
-            values[name][pad].append(value)
+            values[name][pad][round_] = value
     if not placements:
         raise SystemExit(f'{directory}: no round-R-pad-P.jsonl runs')
     pads = sorted(placements)
     pairs = [(a, b) for i, a in enumerate(pads) for b in pads[i + 1:]]
-    rows = []
+    if len({frozenset(rounds) for rounds in runs_by_pad.values()}) != 1:
+        raise SystemExit(f'{directory}: the pads were not run in the same rounds')
+    rows, incomplete = [], []
     for name, by_pad in sorted(values.items()):
-        if set(by_pad) != set(pads):
+        if any(set(by_pad.get(pad, {})) != runs_by_pad[pad] for pad in pads):
+            incomplete.append(name)
             continue
-        ranges = {pad: spread(by_pad[pad]) for pad in pads}
+        ranges = {pad: spread(by_pad[pad].values()) for pad in pads}
         mid = {pad: (r['min'] + r['max']) / 2 for pad, r in ranges.items()}
         separated = [(a, b) for a, b in pairs
                      if (ranges[a]['max'] < ranges[b]['min'] or ranges[b]['max'] < ranges[a]['min'])
@@ -156,7 +190,7 @@ def analyze(directory):
                    commit=metas[0].get('commit'), rounds=len(rounds), runs=len(metas),
                    placements={str(p): placements[p] for p in pads},
                    shift_bytes={str(p): shifts[p] - shifts[pads[0]] for p in pads},
-                   min_change=MIN_CHANGE, metrics=rows)
+                   min_change=MIN_CHANGE, metrics=rows, incomplete=incomplete)
     (directory / 'analysis.json').write_text(json.dumps(summary, indent=2) + '\n')
 
     print(f"# Placement A/B: {summary['host']}\n")
@@ -192,18 +226,22 @@ def analyze(directory):
     counts = collections.Counter(r['verdict'] for r in rows)
     print(f"\nOf {len(rows)} metrics: {counts['line offset']} line offset, {counts['partial']} "
           f"partial, {counts['same-offset pair separated']} same-offset pair separated, "
-          f"{counts['none']} none. Between: spread of the placement midpoints over the smallest; "
+          f"{counts['none']} none; {len(incomplete)} incomplete (missing from some run, "
+          'no verdict). Between: spread of the placement midpoints over the smallest; '
           'Within: the largest range over its midpoint within one placement. With few rounds a '
           'separated metric is a candidate, not a proof: confirm it with more rounds or on a '
           'second day.')
 
 
 def main():
-    if len(sys.argv) != 3 or sys.argv[1] not in ('signature', 'kernels', 'analyze'):
+    commands = {'signature': 3, 'kernels': 3, 'analyze': 3, 'order': 4}
+    if len(sys.argv) < 2 or commands.get(sys.argv[1]) != len(sys.argv):
         print(__doc__, file=sys.stderr)
         return 2
-    command, argument = sys.argv[1:]
-    if command == 'signature':
+    command, argument = sys.argv[1:3]
+    if command == 'order':
+        order(int(argument), int(sys.argv[3]))
+    elif command == 'signature':
         print(signature(json.loads(Path(argument).read_text())))
     elif command == 'kernels':
         sys.stdout.write(kernels(argument))

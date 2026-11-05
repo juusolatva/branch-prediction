@@ -375,12 +375,16 @@ To test whether placement alone changes a machine's Tests 1–4 results, run
 times, each with one top-level `.skip P` at the start of `.text` (through
 `-include`, so the source is unchanged), keeps up to three pads that give new
 kernel line offsets plus pad 64 as a control (pad 0's offsets at other
-absolute addresses), and requires every build's kernel instructions,
+absolute addresses), and requires at least two distinct line offsets
+before adding the control and every build's kernel instructions,
 normalized for addresses, PC-relative displacements and JCC padding, to equal
-pad 0's. It then runs the builds pinned, in rotated order, for three rounds,
-checks every run like `collect-evidence.sh`, and writes `analysis.md`: each
-ratio, effective cost and row's cycles per item, with the placement pairs whose
-ranges over the rounds are disjoint and at least 2% apart. A metric where only
+pad 0's. It then runs the builds pinned in a Williams design (every build in
+every position and directly after every other build equally often: n rounds
+for n builds, 2n when n is odd), checks every run like `collect-evidence.sh`,
+and writes `analysis.md`: each ratio, effective cost and row's cycles per
+item, with the placement pairs whose ranges over the rounds are disjoint and
+at least 2% apart. A metric missing from some run (an unresolved cost, a
+trial without cycles) is listed as incomplete, without a verdict. A metric where only
 pairs with different line offsets separate is consistent with a line-offset
 effect; one where pad 0 and pad 64 separate points to other address bits or
 drift. With GCC on x86-64 and AArch64 a pad moves the code in 32-byte steps
@@ -389,7 +393,8 @@ other toolchains may allow more. `ROUNDS`, `TRIALS`, `TESTS`, `PADS`,
 `MAX_PLACEMENTS`, `CONTROL` and `CPU` override the defaults. A Tests 1–4 run
 with `-n 6` takes about 1.5 minutes on the Ryzen 5 9600X and 6.5 on the
 Raspberry Pi 4. With GCC's two offsets plus the control, the defaults make
-nine runs (at most twelve), about 15 minutes and one hour respectively.
+18 runs (three builds, six rounds), about 30 minutes and two hours
+respectively; `ROUNDS=3` halves that but balances only the positions.
 
 Test 5 exports `site_stats` in site order: each entry records the number of
 ones in its first L bits (bias = ones/L) and its actual fundamental period.
