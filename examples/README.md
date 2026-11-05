@@ -2,18 +2,26 @@
 
 `i5-8350U-standard.md` and `i5-8350U-standard.jsonl` are one run of all
 six tests with the standard profile, kept to show the report and export
-formats of benchmark revision 4 (schema 2). They demonstrate the format;
-they are not a reference result, and RESULTS.md stays the place for
-results.
+formats of benchmark revision 4 (schema 2). `i5-8350U-test7-standard.md`
+and `i5-8350U-test7-standard.jsonl` are the revision 5 Test 7 pilot
+(standard profile). They demonstrate the formats; they are not reference
+results, and RESULTS.md stays the place for results.
 
 - Machine: Intel Core i5-8350U laptop on AC power, Fedora 44.
-- Command: `./run.sh --hard -n 6 --cpu 2 -o examples/i5-8350U-standard.md --json examples/i5-8350U-standard.jsonl`
+- Commands:
+  `./run.sh --hard -n 6 --cpu 2 -o examples/i5-8350U-standard.md --json examples/i5-8350U-standard.jsonl`
+  (revision 4) and
+  `BRANCH_BENCH_MANIFEST=run.code.json ./run.sh -t 7 -n 6 --cpu 3 -o t7.md --json t7.jsonl`
+  (revision 5, GCC 16.2.1, `powersave` governor, load average about 1.6;
+  the binary and manifest stay local).
 - Commit: shown in the report's header (`Commit:`) and the export's
   `meta` record.
 
-Check that the two files agree:
+Check that each pair of files agrees:
 
 ```sh
 python3 .github/scripts/check_export.py examples/i5-8350U-standard.jsonl \
     --report examples/i5-8350U-standard.md
+python3 .github/scripts/check_export.py examples/i5-8350U-test7-standard.jsonl \
+    --report examples/i5-8350U-test7-standard.md
 ```

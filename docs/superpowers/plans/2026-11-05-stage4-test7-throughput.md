@@ -82,8 +82,11 @@ optional front-end PMU groups remain later Stage 4 work.
 | research | 16, 64, 256, 1024, 4096 | 8, 16, 32, 64 | 0, 4, 28, 60 | 2²⁴ | 320 |
 
 Rows are enumerated N, then P, then S, then kind (jump, taken, not-taken,
-fill). P = 28 puts x86 sites across 32-byte boundaries at every spacing
-(every fourth site at S = 8); P = 0 puts none there.
+fill). A site's line offset is (P + i·S) mod 64. With x86's 5- and 6-byte
+sites, P = 28 puts sites across 32-byte boundaries at every spacing (all
+of them at S = 32 and 64, half at S = 16, a quarter at S = 8; at S = 32
+half also cross a 64-byte line); P = 0 puts none there. N = 1024 at
+S = 32 and 64 makes 32 and 64 KiB bodies.
 
 ## Skips
 
@@ -94,14 +97,68 @@ after the measured ones with zero work and no kernel, like Test 5.
 
 ## Deliverables
 
-- [ ] Fill kind in the emitter, restricted validator, work counts,
+- [x] Fill kind in the emitter, restricted validator, work counts,
   harness (85 layouts) and `check_layout.py`, with a fill negative fixture.
-- [ ] Emitter compiled into every build; Test 7 rows, pairs, curve table
+- [x] Emitter compiled into every build; Test 7 rows, pairs, curve table
   and notes; `kernel_descs[]` entry `layout_chain` (backend
-  `generated-x86_64`/`generated-aarch64`/`none`).
-- [ ] `check_export.py`: grid, params, re-emitted code hashes, boundary
+  `generated-x86_64`/`generated-aarch64`, or `none` when the build cannot
+  execute generated code).
+- [x] `check_export.py`: grid, params, re-emitted code hashes, boundary
   counts, branch totals, pairs and the throughput table; a negative
-  fixture in `smoke_test.sh`.
-- [ ] Smoke, perf_test, CI and documentation updates; revision 5.
-- [ ] Hardware pilot on the i5-8350U (`--profile standard -n 6`),
+  fixture in `smoke_test.sh` and eight in `check_export_test.py`.
+- [x] Smoke, perf_test, CI and documentation updates; revision 5.
+- [x] Hardware pilot on the i5-8350U (`--profile standard -n 6`),
   recorded below with its limits.
+
+## Local verification (2026-11-05)
+
+- GCC 16.2.1 and Clang 22.1.8 build with `-Werror`; `clang --analyze`
+  reports nothing for `branch_bench.c`. The revision-4 kernels'
+  disassembly equals `main`'s apart from the leaf table's data address,
+  and `check_kernels.sh` (GCC and Clang) and `check_jcc.sh` pass.
+- The harness decodes 85 layouts natively on x86-64 and 85 AArch64
+  layouts with cross-binutils (execution skipped), rejecting 13 negative
+  fixtures each. The checker's re-emitter reproduces all 136 sequential
+  harness layouts of both architectures byte for byte.
+- `smoke_test.sh`, `perf_test` (asm and C kernels), `check_export_test.py`
+  (21 tests), Clang ASan+UBSan, MSan and `-fsanitize=function`, the
+  `-U__linux__` path (every row skipped with reason 1, backend `none`)
+  and the fake-perf partial-counter runs pass. GCC sanitizer runtimes are
+  unavailable here, as before; CI runs them.
+- The default run's console and report format equal `main`'s with
+  numbers masked, apart from the revision.
+
+## Hardware pilot
+
+`BRANCH_BENCH_MANIFEST=run.code.json ./run.sh -t 7 -n 6 --cpu 3`, commit
+`bfd7495`, i5-8350U (Kaby Lake R), Fedora 44, GCC 16.2.1, `powersave`
+governor, load average about 1.6. It took 29 s; the export, report and
+manifest pass `check_export.py --code-manifest`. Kept as
+`examples/i5-8350U-test7-standard.{md,jsonl}`; the binary and manifest
+stay local.
+
+- Measured branch counts exceeded `generated_branches` by 45–175 per call
+  (mostly 48–60) in all 384 trials, for branch kinds and fill alike, out of
+  8 thousand to 17 million branches per call. The excess is the call into
+  `layout_chain`, its return and the perf/timer wrapper; the generated
+  totals are consistent with this CPU's retired-branch event, though the
+  wrapper's share is not separately measured.
+- Taken kinds (jump and taken alike) ran at about 1.03–1.09 cycles per
+  site at N = 64, S = 32 and 64 with P = 0, and about 2.07–2.11 at
+  P = 28, where every site crosses a 32-byte boundary; this is consistent
+  with Intel's JCC-erratum microcode, not established by it. At S = 8
+  and 16 they took 1.9–2.5 cycles regardless of placement.
+- N = 1024 jumps took about 2.0 cycles per site up to 32 KiB of code at
+  P = 0 (2.1–2.5 at P = 28) and about 4.0–4.1 at 64 KiB (S = 64).
+- Not-taken and fill agreed within a few percent wherever padding is
+  executed (for example 15.53 vs. 15.32 cycles at N = 64, S = 64), so
+  there the nops, not the not-taken branch, set the rate. At S = 8 they
+  differed more (1.26 vs. 1.12; 1.04 vs. 0.78 at P = 28).
+- Misses stayed small: a median of 17 per call and at most 511, in the
+  N = 1024 not-taken rows, against 2²⁴ site executions.
+- Time ratios were noisier than cycles (some trial ranges spanned two
+  times the median), so read the cycles columns.
+
+These are observations of one construction on one machine. AArch64 and
+AMD timing, duration-scaling checks, seed/placement replication and
+front-end diagnostic events remain open.
