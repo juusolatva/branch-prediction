@@ -180,6 +180,16 @@ jobs:
           PADS="0 32" ROUNDS=1 TRIALS=1 TESTS=1 ./placement-ab.sh
           grep -q '^| 32 | 32 | ' placement-ab-*/analysis.md
 
+      # ALIGN=4 must keep a 4-byte pad on AArch64 (x86-64's JCC padding
+      # redistributes it, so the exact shift is checked on arm64 only).
+      - name: Placement A/B with ALIGN=4 moves the kernels by 4 bytes
+        if: runner.arch == 'ARM64'
+        run: |
+          rm -rf placement-ab-*
+          ALIGN=4 PADS="0 4" ROUNDS=1 TRIALS=1 TESTS=1 ./placement-ab.sh
+          grep -q '^| 4 | 4 | ' placement-ab-*/analysis.md
+          grep -q 'falign-functions=4' placement-ab-*/analysis.md
+
   # Ubuntu 24.04's GCC 13 lags the GCC people build with locally, and codegen
   # (lost branches, jump layout) changes between versions.
   gcc-latest:

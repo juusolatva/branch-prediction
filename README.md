@@ -335,7 +335,10 @@ rows across runs.
   up to a third, and some layouts kept a run-long slow state that other runs
   did not reproduce. `./placement-ab.sh` tests the first finding on one
   machine: it builds the same kernels at different line offsets and
-  alternates the builds in one pinned session (see below).
+  alternates the builds in one pinned session (see below). Its
+  [2026-11-05 results](docs/placement-ab-2026-11-05/README.md) confirm
+  line offset as a first-order variable on the x86-64 machines; a 32-byte
+  shift had no effect on the Raspberry Pi 4.
 - Cache residency is not measured. Test 5's footprint per cell is fixed
   and reported, but larger N also means more code.
 - In Test 5 the block and pass loop branches are counted with the data
@@ -384,14 +387,24 @@ every position and directly after every other build equally often: n rounds
 for n builds, 2n when n is odd), checks every run like `collect-evidence.sh`,
 and writes `analysis.md`: each ratio, effective cost and row's cycles per
 item, with the placement pairs whose ranges over the rounds are disjoint and
-at least 2% apart. A metric missing from some run (an unresolved cost, a
+at least 2% apart. Each metric is judged against the line offsets of the
+kernels it measures (a row's kernel, both kernels of a pair, Test 3's caller
+with its leaves), and the pads that share them are listed as its groups;
+the summary ends with the chance that two equal placements get disjoint
+ranges with this many rounds (2.9% for 4 rounds, 0.22% for 6). A metric missing from some run (an unresolved cost, a
 trial without cycles) is listed as incomplete, without a verdict. A metric where only
 pairs with different line offsets separate is consistent with a line-offset
 effect; one where pad 0 and pad 64 separate points to other address bits or
-drift. With GCC on x86-64 and AArch64 a pad moves the code in 32-byte steps
-(the rest is absorbed by alignment), so it tests two line offsets per kernel;
-other toolchains may allow more. `ROUNDS`, `TRIALS`, `TESTS`, `PADS`,
-`MAX_PLACEMENTS`, `CONTROL` and `BENCH_CPU` override the defaults (both
+drift. Under GCC's default alignment a pad moves the code in 32-byte steps
+with GCC 14–15 on x86-64 and AArch64 (two line offsets per kernel) and in
+16-byte steps with GCC 16 on x86-64; other toolchains may differ.
+`ALIGN=N` (a power of two up to 64) builds every pad, pad 0 included, with
+`-falign-functions`, `-falign-loops`, `-falign-jumps` and `-falign-labels`
+set to N, so smaller steps survive: on AArch64 `ALIGN=4` moves every kernel
+by exactly the pad (on x86-64 the JCC padding still redistributes it). Those
+builds are not run.sh's, so only the comparison between pads counts.
+`ROUNDS`, `TRIALS`, `TESTS`, `PADS`, `MAX_PLACEMENTS`, `CONTROL`, `ALIGN` and
+`BENCH_CPU` override the defaults (both
 scripts take `BENCH_CPU`, not `CPU`, because openSUSE's `/etc/profile`
 exports `CPU` as the machine name). A Tests 1–4 run
 with `-n 6` takes about 1.5 minutes on the Ryzen 5 9600X and 6.5 on the
