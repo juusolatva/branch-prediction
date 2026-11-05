@@ -7,16 +7,18 @@ scaled counts against its raw counts and scheduling times.  With --report,
 also checks that the Markdown report shows the same medians, ranges,
 counter columns, Miss %, misses per item, ratios, effective-cost lines
 (resolved and inconclusive), Tests 1 and 4's condition-count line and
-Test 5's matrices, Test 6's loop-exit curve and Test 7's throughput table.
+Test 5's matrices, Test 6's loop-exit curve and the curve tables of Tests
+7 and 8.
 Every selected test must have a test record with its id, every Test 6 row
 its loop parameters and every Test 5 row its cell parameters, one
 footprint per N in a group, and exposure records that match a replay of
-its training.  Every Test 7 layout is emitted again here, independently of
-the C emitter, and must match its recorded hash, size, boundary counts and
-branch totals.  Revision 4 exports (Tests 1-6) and revision 5 exports are
-accepted.
+its training.  Every Test 7 and 8 layout is emitted again here,
+independently of the C emitter (Test 8's routes rebuilt from the seed),
+and must match its recorded hash or input, size, boundary counts or route
+statistics, and branch totals.  Revision 4 exports (Tests 1-6), revision 5
+exports (also Test 7) and revision 6 exports (also Test 8) are accepted.
 
-Input records: every measured row of Tests 1-5 must have one.  Both rows of
+Input records: every measured row of Tests 1-5 and 8 must have one.  Both rows of
 a pair must have equal work and, where recorded, equal item and
 condition-true counts; a pair that compares two kernels must see the same
 input hash, and a pair that compares two orders of one kernel different
