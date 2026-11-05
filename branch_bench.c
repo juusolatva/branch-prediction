@@ -3,7 +3,8 @@
  *
  * Tests that contrast predictable vs unpredictable branching to measure the
  * real CPU cost of branch misprediction.  Tests 1-4 run by default; tests
- * 5-6 probe pattern learning and loop exits, selected with -t or --hard:
+ * 5-7 probe pattern learning, loop exits and generated-branch throughput,
+ * selected with -t or --hard:
  *
  *  Test 1 — Threshold Sum       sorted vs shuffled array              (classic direct-branch demo)
  *  Test 2 — Bias and Ordering  5 biases × periodic/clustered/shuffled (bias vs sequence structure)
@@ -11,6 +12,7 @@
  *  Test 4 — Branch vs Branchless sorted/shuffled × branch/arithmetic (branchless per order)
  *  Test 5 — Pattern Learnability N sites × L-bit streams, controls   (pattern learning, opt-in)
  *  Test 6 — Loop Exits           counted inner loops, same branch    (loop exits, opt-in)
+ *  Test 7 — Branch Throughput    generated sites × type/spacing/place (front-end throughput, opt-in)
  *
  * On Linux, hardware counters are read via perf_event_open(2) when the kernel
  * allows it (in a VM only if the hypervisor exposes a virtual PMU, which
@@ -65,19 +67,19 @@
 
 /* ── Tuneable parameters ─────────────────────────────────────────────────── */
 #define DEFAULT_SIZE  (1u << 22)   /* 4 194 304 elements (tests 1/2/4) or calls (test 3) */
-#define DEFAULT_REPS  64           /* passes (tests 1/2/4); tests 5/6 use profiles  */
+#define DEFAULT_REPS  64           /* passes (tests 1/2/4); tests 5–7 use profiles  */
 #define THRESHOLD     128          /* byte comparison threshold               */
 #define NUM_FUNCS     64           /* leaf targets, largest count (test 3)    */
 #define T5_MAX_SITES 512            /* largest fixed pattern kernel */
 #define T3_COUNTS     7            /* target counts 1, 2, 4, ... 64 (test 3)  */
-#define NUM_TESTS     6
-#define DEFAULT_TESTS 0xFu         /* tests run without -t: 1–4 (5 and 6 are opt-in) */
-#define HARD_TESTS    0x3Fu        /* tests run with --hard: all six              */
+#define NUM_TESTS     7
+#define DEFAULT_TESTS 0xFu         /* tests run without -t: 1–4 (5–7 are opt-in) */
+#define HARD_TESTS    0x7Fu        /* tests run with --hard: all seven            */
 #define MAX_TRIALS    99           /* upper limit for -n/--trials             */
 #define MAX_SIZE      (1UL << 30)  /* upper limit for --size                  */
 #define MAX_REPS      100000UL     /* upper limit for --reps                  */
 #define MAX_CPU       1023         /* highest CPU number for --cpu            */
-#define BENCH_REVISION 4           /* bumped whenever measurements change     */
+#define BENCH_REVISION 5           /* bumped whenever measurements change     */
 #define DEFAULT_SEED  0xdeadbeefcafe1234ULL  /* --seed default */
 
 /* Test 2: biases (each with its periodic word) and their common period */
@@ -147,13 +149,13 @@ static int      trials = 1;            /* -n/--trials: measured trials per strea
                                           after TRAIN_RUNS untimed runs */
 static unsigned tests_selected = 0;    /* -t/--test bitmask (bit n-1 = test n);
                                           0 = DEFAULT_TESTS (1–4) */
-static int      hard_selected = 0;     /* --hard: all tests, including 5 and 6 */
+static int      hard_selected = 0;     /* --hard: all tests, including 5–7 */
 static u64      base_seed = DEFAULT_SEED;  /* --seed: every test's input derives from it */
 static int      seed_given = 0;        /* --seed was on the command line */
 static int      cpu_requested = -1;    /* --cpu: CPU to pin to, -1 = none */
 static const char *json_path = NULL;   /* --json: JSON Lines export file */
 
-/* --profile: which grids Tests 5 and 6 measure.  Tests 1–4 ignore it. */
+/* --profile: which grids Tests 5–7 measure.  Tests 1–4 ignore it. */
 typedef enum { PROFILE_QUICK, PROFILE_STANDARD, PROFILE_RESEARCH } Profile;
 static const char *const profile_names[] = { "quick", "standard", "research" };
 static Profile  profile = PROFILE_STANDARD;
@@ -538,10 +540,11 @@ static int trial_count(void)
 }
 
 /* Work per trial: elements (Tests 1/2/4, all passes), indirect calls
- * (Test 3), data-branch executions (Test 5), or completed loops (Test 6). */
+ * (Test 3), data-branch executions (Test 5), completed loops (Test 6), or
+ * generated site executions (Test 7). */
 typedef struct {
     u64         count;
-    const char *unit;      /* "elem", "call", "branch" or "loop" */
+    const char *unit;      /* "elem", "call", "branch", "loop" or "site" */
 } Work;
 
 /* ─────────────────────────────────────────────────────────────────────────
@@ -552,7 +555,7 @@ typedef struct {
  * can be rebuilt from the trials.  The trial log grows only between tests
  * (reserve_trials()), so nothing is allocated while measuring.
  * ───────────────────────────────────────────────────────────────────────── */
-#define MAX_PAIRS         64
+#define MAX_PAIRS         256
 #define TRAIN_RUNS        1         /* untimed runs before every measured trial */
 #define COST_MIN_MISSES_PER_PAIR 1000.0
 
@@ -3220,6 +3223,822 @@ static void run_test6(FILE *report)
     printf("\n");
 }
 
+/* ═══════════════════════════════════════════════════════════════════════════
+ *
+ *  Generated layouts (Stage 4): a checked emitter of bounded x86-64 SysV
+ *  and AArch64 AAPCS64 leaf functions, a separate restricted validator,
+ *  and RW → RX executable mappings.  Test 7 measures them; the
+ *  development harness .github/scripts/layout_test.c checks them, and
+ *  .github/scripts/check_layout.py decodes its dumps independently.
+ *
+ * ═══════════════════════════════════════════════════════════════════════════ */
+#if defined(__linux__) && defined(__ELF__) && defined(__LP64__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && \
+    (defined(__x86_64__) || defined(__aarch64__))
+#  include <sys/mman.h>
+#  define LAYOUT_EXEC 1
+#else
+#  define LAYOUT_EXEC 0
+#endif
+#ifndef LAYOUT_MMAP
+#  define LAYOUT_MMAP mmap
+#  define LAYOUT_MPROTECT mprotect
+#  define LAYOUT_MUNMAP munmap
+#endif
+
+enum { LAYOUT_X86 = 1, LAYOUT_ARM = 2 };
+/* Site kinds: unconditional taken, conditional taken, conditional not
+ * taken, and the fill control (a site-length nop, no branch). */
+enum { LAYOUT_JUMP = 0, LAYOUT_TAKEN = 1, LAYOUT_NOT_TAKEN = 2, LAYOUT_FILL = 3 };
+typedef enum {
+    LAYOUT_OK, LAYOUT_CONFIG, LAYOUT_ORDER, LAYOUT_RANGE, LAYOUT_BYTES,
+    LAYOUT_MEMORY, LAYOUT_UNSUPPORTED, LAYOUT_MAP_FAILED, LAYOUT_PROTECT_FAILED
+} LayoutStatus;
+#define LAYOUT_MAX_NODES 32768u
+#define LAYOUT_MAX_BYTES (3u << 20)
+typedef struct {
+    int arch, kind;
+    size_t nodes, spacing, placement;
+} LayoutSpec;
+typedef struct {
+    size_t nodes_offset, setup, tail, exit, bytes;
+} LayoutInfo;
+typedef struct {
+    void *base;
+    size_t extent;
+    u64 (*call)(u64);
+} LayoutMapping;
+
+static const char *layout_status(LayoutStatus status)
+{
+    static const char *const names[] = {
+        "ok", "invalid-config", "invalid-order", "displacement-range", "invalid-bytes",
+        "allocation-failed", "unsupported-backend", "mapping-failed", "protection-failed"
+    };
+    return names[status];
+}
+
+static LayoutStatus layout_geometry(const LayoutSpec *s, LayoutInfo *g)
+{
+    if ((s->arch != LAYOUT_X86 && s->arch != LAYOUT_ARM) ||
+        s->kind < LAYOUT_JUMP || s->kind > LAYOUT_FILL ||
+        !s->nodes || s->nodes > LAYOUT_MAX_NODES ||
+        s->spacing < 8 || s->spacing > 64 || s->placement > 63 ||
+        (s->arch == LAYOUT_ARM && (s->spacing % 4 || s->placement % 4)))
+        return LAYOUT_CONFIG;
+    g->nodes_offset = 64 + s->placement;
+    g->setup = g->nodes_offset - (s->arch == LAYOUT_X86 ? 2 : 4);
+    const size_t tail_size = s->arch == LAYOUT_X86 ? 18 : 20;
+    if (s->nodes > (SIZE_MAX - g->nodes_offset - tail_size) / s->spacing)
+        return LAYOUT_RANGE;
+    g->tail = g->nodes_offset + s->nodes * s->spacing;
+    g->bytes = g->tail + tail_size;
+    g->exit = g->bytes - (s->arch == LAYOUT_X86 ? 1 : 4);
+    return g->bytes <= LAYOUT_MAX_BYTES ? LAYOUT_OK : LAYOUT_RANGE;
+}
+
+/* Explicit little-endian access works on either emitting host. */
+static void layout_put32(u8 *p, uint32_t value)
+{
+    for (unsigned i = 0; i < 4; i++) p[i] = (u8)(value >> (8 * i));
+}
+
+static uint32_t layout_get32(const u8 *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static LayoutStatus layout_branch(u8 *data, int arch, size_t at, size_t target, int kind)
+{
+    if (at > LAYOUT_MAX_BYTES || target > LAYOUT_MAX_BYTES) return LAYOUT_RANGE;
+    const int length = kind == LAYOUT_JUMP ? 5 : 6;
+    int64_t delta = (int64_t)target - (int64_t)at;
+    if (arch == LAYOUT_X86) {
+        delta -= length;
+        if (delta < INT32_MIN || delta > INT32_MAX) return LAYOUT_RANGE;
+        if (kind == LAYOUT_JUMP) data[at] = 0xe9;
+        else { data[at] = 0x0f; data[at + 1] = kind == LAYOUT_TAKEN ? 0x84 : 0x85; }
+        layout_put32(data + at + length - 4, (uint32_t)delta);
+    } else {
+        const unsigned bits = kind == LAYOUT_JUMP ? 26 : 19;
+        const int64_t limit = (int64_t)1 << (bits - 1);
+        if (delta % 4 || delta / 4 < -limit || delta / 4 >= limit) return LAYOUT_RANGE;
+        const uint32_t imm = (uint32_t)(delta / 4) & (((uint32_t)1 << bits) - 1);
+        const uint32_t code = kind == LAYOUT_JUMP ? 0x14000000u | imm :
+                              0x54000000u | (imm << 5) | (kind == LAYOUT_TAKEN ? 0 : 1);
+        layout_put32(data + at, code);
+    }
+    return LAYOUT_OK;
+}
+
+/* A fill site: the not-taken site's length without a branch (x86 nopw
+ * 0x0(%rax,%rax,1), six bytes; A64 nop). */
+static const u8 layout_x86_fill[6] = { 0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00 };
+
+static void layout_fill_site(u8 *data, int arch, size_t at)
+{
+    if (arch == LAYOUT_X86) memcpy(data + at, layout_x86_fill, sizeof layout_x86_fill);
+    else layout_put32(data + at, 0xd503201fu);
+}
+
+/* Bytes of one site's instruction. */
+static size_t layout_site_length(int arch, int kind)
+{
+    if (arch == LAYOUT_ARM) return 4;
+    return kind == LAYOUT_JUMP ? 5 : 6;
+}
+
+static LayoutStatus layout_check_order(const LayoutSpec *s, const size_t *order)
+{
+    if (!order || order[0] != 0) return LAYOUT_ORDER;
+    u8 *seen = calloc(s->nodes, 1);
+    if (!seen) return LAYOUT_MEMORY;
+    LayoutStatus status = LAYOUT_OK;
+    for (size_t i = 0; i < s->nodes; i++) {
+        if (order[i] >= s->nodes || seen[order[i]] ||
+            ((s->kind == LAYOUT_NOT_TAKEN || s->kind == LAYOUT_FILL) && order[i] != i)) {
+            status = LAYOUT_ORDER;
+            break;
+        }
+        seen[order[i]] = 1;
+    }
+    free(seen);
+    return status;
+}
+
+static LayoutStatus layout_emit_ends(const LayoutSpec *s, const LayoutInfo *g, u8 *data)
+{
+    LayoutStatus status;
+    if (s->arch == LAYOUT_X86) {
+        static const u8 header[] = {
+            0xf3,0x0f,0x1e,0xfa, 0x31,0xc0, 0x48,0x85,0xff,
+            0x0f,0x85,5,0,0,0, 0xe9,0,0,0,0, 0x31,0xd2, 0xe9,0,0,0,0
+        };
+        static const u8 tail[] = {
+            0x48,0xff,0xc0, 0x48,0xff,0xcf, 0x0f,0x84,5,0,0,0, 0xe9,0,0,0,0, 0xc3
+        };
+        memcpy(data, header, sizeof header);
+        memcpy(data + g->tail, tail, sizeof tail);
+        data[g->setup] = 0x85; data[g->setup + 1] = 0xd2; /* test edx,edx */
+        status = layout_branch(data, s->arch, 15, g->exit, LAYOUT_JUMP);
+        if (status == LAYOUT_OK) status = layout_branch(data, s->arch, 22, g->setup, LAYOUT_JUMP);
+        if (status == LAYOUT_OK) status = layout_branch(data, s->arch, g->tail + 12, g->setup, LAYOUT_JUMP);
+    } else {
+        static const uint32_t header[] = {
+            0xd503245fu, 0xaa0003e1u, 0xd2800000u, 0xb5000041u, 0x14000000u, 0x14000000u
+        }; /* bti c; mov x1,x0; mov x0,0; cbnz x1,+8; b exit; b setup */
+        static const uint32_t tail[] = {
+            0x91000400u, 0xf1000421u, 0x54000040u, 0x14000000u, 0xd65f03c0u
+        }; /* add x0,1; subs x1,1; b.eq exit; b setup; ret */
+        for (size_t i = 0; i < sizeof header / sizeof header[0]; i++) layout_put32(data + 4 * i, header[i]);
+        for (size_t i = 0; i < sizeof tail / sizeof tail[0]; i++) layout_put32(data + g->tail + 4 * i, tail[i]);
+        layout_put32(data + g->setup, 0xeb1f03ffu); /* cmp xzr,xzr: ready Z=1 */
+        status = layout_branch(data, s->arch, 16, g->exit, LAYOUT_JUMP);
+        if (status == LAYOUT_OK) status = layout_branch(data, s->arch, 20, g->setup, LAYOUT_JUMP);
+        if (status == LAYOUT_OK) status = layout_branch(data, s->arch, g->tail + 12, g->setup, LAYOUT_JUMP);
+    }
+    return status;
+}
+
+static LayoutStatus layout_emit(const LayoutSpec *s, const size_t *order,
+                                u8 *data, size_t capacity, LayoutInfo *info)
+{
+    LayoutInfo g;
+    LayoutStatus status = layout_geometry(s, &g);
+    if (status != LAYOUT_OK) return status;
+    if (!data || capacity < g.bytes) return LAYOUT_RANGE;
+    status = layout_check_order(s, order);
+    if (status != LAYOUT_OK) return status;
+    if (s->arch == LAYOUT_X86) memset(data, 0x90, g.bytes);
+    else for (size_t i = 0; i < g.bytes; i += 4) layout_put32(data + i, 0xd503201fu);
+    status = layout_emit_ends(s, &g, data);
+    for (size_t i = 0; i < s->nodes && status == LAYOUT_OK; i++) {
+        const size_t at = g.nodes_offset + order[i] * s->spacing;
+        if (s->kind == LAYOUT_FILL) {
+            layout_fill_site(data, s->arch, at);
+            continue;
+        }
+        const size_t target = i + 1 == s->nodes ? g.tail : g.nodes_offset + order[i + 1] * s->spacing;
+        status = layout_branch(data, s->arch, at, target, s->kind);
+    }
+    if (status == LAYOUT_OK) *info = g;
+    return status;
+}
+
+/* Restricted decoder: separate from the encoder, including signed offsets.
+ * No arbitrary instruction can reach execution through this validator. */
+static size_t layout_target(const u8 *data, int arch, size_t at, int kind)
+{
+    uint32_t raw;
+    unsigned bits;
+    size_t origin;
+    if (arch == LAYOUT_X86) {
+        const size_t length = kind == LAYOUT_JUMP ? 5 : 6;
+        if (kind == LAYOUT_JUMP) { if (data[at] != 0xe9) return SIZE_MAX; }
+        else if (data[at] != 0x0f || data[at + 1] != (kind == LAYOUT_TAKEN ? 0x84 : 0x85)) return SIZE_MAX;
+        raw = layout_get32(data + at + length - 4);
+        bits = 32;
+        origin = at + length;
+    } else {
+        const uint32_t code = layout_get32(data + at);
+        if (kind == LAYOUT_JUMP) {
+            if ((code & 0xfc000000u) != 0x14000000u) return SIZE_MAX;
+            raw = code & 0x03ffffffu; bits = 26;
+        } else {
+            if ((code & 0xff00001fu) != (kind == LAYOUT_TAKEN ? 0x54000000u : 0x54000001u)) return SIZE_MAX;
+            raw = (code >> 5) & 0x7ffffu; bits = 19;
+        }
+        origin = at;
+    }
+    const int64_t signed_value = (raw & ((uint32_t)1 << (bits - 1))) ?
+        (int64_t)raw - ((int64_t)1 << bits) : (int64_t)raw;
+    const int64_t target = (int64_t)origin + signed_value * (arch == LAYOUT_ARM ? 4 : 1);
+    return target < 0 || target > LAYOUT_MAX_BYTES ? SIZE_MAX : (size_t)target;
+}
+
+static int layout_padding(const u8 *data, size_t first, size_t end, int arch)
+{
+    if (arch == LAYOUT_X86) {
+        for (size_t i = first; i < end; i++) if (data[i] != 0x90) return 0;
+    } else {
+        for (size_t i = first; i < end; i += 4) if (layout_get32(data + i) != 0xd503201fu) return 0;
+    }
+    return 1;
+}
+
+/* The fall-through of a fill site, or SIZE_MAX if its bytes differ. */
+static size_t layout_fill_target(const u8 *data, int arch, size_t at, size_t spacing)
+{
+    if (arch == LAYOUT_X86) {
+        static const u8 fill[6] = { 0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00 };
+        if (memcmp(data + at, fill, sizeof fill)) return SIZE_MAX;
+    } else if (layout_get32(data + at) != 0xd503201fu) {
+        return SIZE_MAX;
+    }
+    return at + spacing;
+}
+
+static int layout_valid_ends(const LayoutSpec *s, const LayoutInfo *g, const u8 *data)
+{
+    if (s->arch == LAYOUT_X86) {
+        static const u8 first[] = {0xf3,0x0f,0x1e,0xfa,0x31,0xc0,0x48,0x85,0xff};
+        static const u8 close[] = {0x48,0xff,0xc0,0x48,0xff,0xcf};
+        if (memcmp(data, first, sizeof first) || data[20] != 0x31 || data[21] != 0xd2 ||
+            data[g->setup] != 0x85 || data[g->setup + 1] != 0xd2 ||
+            memcmp(data + g->tail, close, sizeof close) || data[g->exit] != 0xc3 ||
+            layout_target(data, s->arch, 9, LAYOUT_NOT_TAKEN) != 20 ||
+            layout_target(data, s->arch, 15, LAYOUT_JUMP) != g->exit ||
+            layout_target(data, s->arch, 22, LAYOUT_JUMP) != g->setup ||
+            layout_target(data, s->arch, g->tail + 6, LAYOUT_TAKEN) != g->exit ||
+            !layout_padding(data, 27, g->setup, s->arch)) return 0;
+    } else {
+        if (layout_get32(data) != 0xd503245fu || layout_get32(data + 4) != 0xaa0003e1u ||
+            layout_get32(data + 8) != 0xd2800000u || layout_get32(data + 12) != 0xb5000041u ||
+            layout_get32(data + g->setup) != 0xeb1f03ffu ||
+            layout_get32(data + g->tail) != 0x91000400u ||
+            layout_get32(data + g->tail + 4) != 0xf1000421u ||
+            layout_get32(data + g->exit) != 0xd65f03c0u ||
+            layout_target(data, s->arch, 16, LAYOUT_JUMP) != g->exit ||
+            layout_target(data, s->arch, 20, LAYOUT_JUMP) != g->setup ||
+            layout_target(data, s->arch, g->tail + 8, LAYOUT_TAKEN) != g->exit ||
+            !layout_padding(data, 24, g->setup, s->arch)) return 0;
+    }
+    return layout_target(data, s->arch, g->tail + 12, LAYOUT_JUMP) == g->setup;
+}
+
+static LayoutStatus layout_validate(const LayoutSpec *s, const u8 *data, size_t bytes)
+{
+    LayoutInfo g;
+    LayoutStatus status = layout_geometry(s, &g);
+    if (status != LAYOUT_OK) return status;
+    if (!data || bytes != g.bytes || !layout_valid_ends(s, &g, data)) return LAYOUT_BYTES;
+    u8 *seen = calloc(s->nodes, 1);
+    if (!seen) return LAYOUT_MEMORY;
+    size_t at = g.nodes_offset;
+    status = LAYOUT_BYTES;
+    for (size_t step = 0; step < s->nodes; step++) {
+        if (at < g.nodes_offset || at >= g.tail || (at - g.nodes_offset) % s->spacing) break;
+        const size_t node = (at - g.nodes_offset) / s->spacing;
+        if (seen[node]) break;
+        seen[node] = 1;
+        const size_t length = layout_site_length(s->arch, s->kind);
+        const size_t target = s->kind == LAYOUT_FILL ? layout_fill_target(data, s->arch, at, s->spacing) :
+                              layout_target(data, s->arch, at, s->kind);
+        if (!layout_padding(data, at + length, at + s->spacing, s->arch)) break;
+        if ((s->kind == LAYOUT_NOT_TAKEN || s->kind == LAYOUT_FILL) && target != at + s->spacing) break;
+        at = target;
+        if (step + 1 == s->nodes && at == g.tail) status = LAYOUT_OK;
+    }
+    free(seen);
+    return status;
+}
+
+/* Site executions (*tested) and generated-code branches per call.  The
+ * branch total includes guard, entry routing, loop closure and ret, but
+ * excludes the caller's indirect call and timer/perf wrapper; fill sites
+ * are no branches. */
+static LayoutStatus layout_work(const LayoutSpec *s, u64 traversals, u64 *tested, u64 *branches)
+{
+    LayoutInfo g;
+    LayoutStatus status = layout_geometry(s, &g);
+    if (status != LAYOUT_OK) return status;
+    if (traversals > (UINT64_MAX - 2) / ((u64)s->nodes + 2)) return LAYOUT_RANGE;
+    *tested = (u64)s->nodes * traversals;
+    const u64 per = (s->kind == LAYOUT_FILL ? 0 : (u64)s->nodes) + 2;
+    *branches = traversals ? per * traversals + 2 : 3;
+    return LAYOUT_OK;
+}
+
+static int layout_native(int arch)
+{
+#if LAYOUT_EXEC && defined(__x86_64__)
+    return arch == LAYOUT_X86;
+#elif LAYOUT_EXEC && defined(__aarch64__)
+    return arch == LAYOUT_ARM;
+#else
+    (void)arch;
+    return 0;
+#endif
+}
+
+static LayoutStatus layout_map(const LayoutSpec *s, const u8 *data, size_t bytes, LayoutMapping *m)
+{
+    memset(m, 0, sizeof *m);
+    LayoutStatus status = layout_validate(s, data, bytes);
+    if (status != LAYOUT_OK) return status;
+    if (!layout_native(s->arch)) return LAYOUT_UNSUPPORTED;
+#if LAYOUT_EXEC
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0 || bytes > SIZE_MAX - ((size_t)page_size - 1) || sizeof m->call != sizeof m->base)
+        return LAYOUT_UNSUPPORTED;
+    const size_t extent = ((bytes + (size_t)page_size - 1) / (size_t)page_size) * (size_t)page_size;
+    void *base = LAYOUT_MMAP(NULL, extent, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) return LAYOUT_MAP_FAILED;
+    if (!base) { LAYOUT_MUNMAP(base, extent); return LAYOUT_MAP_FAILED; }
+    memcpy(base, data, bytes);
+    status = layout_validate(s, base, bytes);
+    if (status == LAYOUT_OK) {
+        __builtin___clear_cache((char *)base, (char *)base + bytes);
+        if (LAYOUT_MPROTECT(base, extent, PROT_READ | PROT_EXEC)) status = LAYOUT_PROTECT_FAILED;
+    }
+    if (status != LAYOUT_OK) { LAYOUT_MUNMAP(base, extent); return status; }
+    m->base = base; m->extent = extent;
+    memcpy(&m->call, &base, sizeof m->call);
+    return LAYOUT_OK;
+#else
+    return LAYOUT_UNSUPPORTED;
+#endif
+}
+
+static void layout_unmap(LayoutMapping *m)
+{
+#if LAYOUT_EXEC
+    if (m->base) LAYOUT_MUNMAP(m->base, m->extent);
+#endif
+    memset(m, 0, sizeof *m);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ *
+ *  TEST 7 — Branch Throughput: generated sites of one kind  (opt-in)
+ *
+ *  Each row is one generated layout: N sites of one kind (jump, conditional
+ *  taken, conditional not taken, or the nop fill control) at spacing S and
+ *  placement P, traversed T = budget / N times per call.  Every layout is
+ *  emitted, validated and mapped before the first measurement.  Pairs, the
+ *  control first: jump → taken and fill → not-taken of one geometry.  No effective cost:
+ *  no pair contrasts mispredictions.
+ *
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+#define T7_TITLE "Test 7 — Branch Throughput"
+#define T7_DESC  "N generated sites of one kind (jump, conditional taken, conditional not taken, nop fill) at spacing S and placement P; work is site executions."
+#define T7_KINDS    4
+#define T7_MAX_ROWS 320
+#define T7_CURVE    "**Throughput by layout:**"
+
+static const char *const t7_kind_names[T7_KINDS] = { "jump", "taken", "not-taken", "fill" };
+
+static const unsigned t7_n_quick[] = { 64 };
+static const unsigned t7_n_std[]   = { 64, 1024 };
+static const unsigned t7_n_res[]   = { 16, 64, 256, 1024, 4096 };
+static const unsigned t7_s_quick[] = { 8, 64 };
+static const unsigned t7_s_all[]   = { 8, 16, 32, 64 };
+static const unsigned t7_p_quick[] = { 0 };
+static const unsigned t7_p_std[]   = { 0, 28 };
+static const unsigned t7_p_res[]   = { 0, 4, 28, 60 };
+
+typedef struct {
+    const unsigned *n;
+    int             nn;
+    const unsigned *s;
+    int             ns;
+    const unsigned *p;
+    int             np;
+    u64             budget;   /* site executions per call */
+} T7Profile;
+
+#define T7_LIST(a) a, T5_LEN(a)
+static const T7Profile t7_profiles[] = {
+    { T7_LIST(t7_n_quick), T7_LIST(t7_s_quick), T7_LIST(t7_p_quick), 1ULL << 18 },
+    { T7_LIST(t7_n_std),   T7_LIST(t7_s_all),   T7_LIST(t7_p_std),   1ULL << 24 },
+    { T7_LIST(t7_n_res),   T7_LIST(t7_s_all),   T7_LIST(t7_p_res),   1ULL << 24 },
+};
+#undef T7_LIST
+
+enum { T7_MEASURED = 0, T7_SKIP_BACKEND = 1, T7_SKIP_MAP = 2, T7_SKIP_PROTECT = 3 };
+
+/* The emitter's architecture, and the backend layout_chain declares:
+ * "none" when this build cannot execute generated code (every row skips). */
+#if defined(__x86_64__)
+#  define T7_ARCH LAYOUT_X86
+#elif defined(__aarch64__)
+#  define T7_ARCH LAYOUT_ARM
+#else
+#  define T7_ARCH 0           /* no emitter for this architecture */
+#endif
+#if LAYOUT_EXEC && defined(__x86_64__)
+#  define LAYOUT_BACKEND "generated-x86_64"
+#elif LAYOUT_EXEC && defined(__aarch64__)
+#  define LAYOUT_BACKEND "generated-aarch64"
+#else
+#  define LAYOUT_BACKEND "none"
+#endif
+
+/* One Test 7 row: its layout, its emitted bytes and mapping, and the
+ * variant id t7_number() gives it. */
+typedef struct {
+    LayoutSpec    spec;
+    u64           traversals;
+    int           skip;
+    int           variant;
+    LayoutInfo    info;
+    u8           *code;
+    LayoutMapping map;
+} T7Row;
+
+static int t7_count(const T7Profile *p)
+{
+    return p->nn * p->np * p->ns * T7_KINDS;
+}
+
+/* The profile's rows in grid order (N, then P, then S, then kind). */
+static int t7_rows(const T7Profile *p, T7Row *rows)
+{
+    int k = 0;
+    for (int a = 0; a < p->nn; a++)
+        for (int b = 0; b < p->np; b++)
+            for (int c = 0; c < p->ns; c++)
+                for (int kind = 0; kind < T7_KINDS; kind++) {
+                    T7Row *r = &rows[k++];
+                    memset(r, 0, sizeof *r);
+                    r->spec.arch = T7_ARCH;
+                    r->spec.kind = kind;
+                    r->spec.nodes = p->n[a];
+                    r->spec.spacing = p->s[c];
+                    r->spec.placement = p->p[b];
+                    r->traversals = p->budget / p->n[a];
+                }
+    return k;
+}
+
+/* Instructions of [at, at + len) that cross or end on a `line`-byte
+ * boundary (ends = 1, the JCC-erratum condition) or strictly cross one. */
+static int t7_crosses(size_t at, size_t len, size_t line, int ends)
+{
+    return at / line != (at + len - (ends ? 0 : 1)) / line;
+}
+
+static u64 t7_cross_sites(const T7Row *r, size_t line, int ends)
+{
+    const size_t len = layout_site_length(r->spec.arch, r->spec.kind);
+    u64 n = 0;
+    for (size_t i = 0; i < r->spec.nodes; i++)
+        n += (u64)t7_crosses(r->info.nodes_offset + i * r->spec.spacing, len, line, ends);
+    return n;
+}
+
+/* Generated branches outside the sites that cross or end on a 32-byte
+ * boundary: guard and entry jumps, closure (x86: dec + je fuse, so their
+ * span counts), back edge and return. */
+static u64 t7_cross_other(const T7Row *r)
+{
+    const LayoutInfo *g = &r->info;
+    size_t at[6];
+    size_t len[6];
+    if (r->spec.arch == LAYOUT_X86) {
+        const size_t a[6] = { 6, 15, 22, g->tail + 3, g->tail + 12, g->exit };
+        const size_t l[6] = { 9, 5, 5, 9, 5, 1 };
+        memcpy(at, a, sizeof at);
+        memcpy(len, l, sizeof len);
+    } else {
+        const size_t a[6] = { 12, 16, 20, g->tail + 8, g->tail + 12, g->exit };
+        for (int i = 0; i < 6; i++) { at[i] = a[i]; len[i] = 4; }
+    }
+    u64 n = 0;
+    for (int i = 0; i < 6; i++) n += (u64)t7_crosses(at[i], len[i], 32, 1);
+    return n;
+}
+
+/* Emits, validates and maps one row; an emission failure is an internal
+ * error, because every grid layout is valid. */
+static void t7_prepare(T7Row *r, const size_t *order)
+{
+    if (!r->spec.arch) { r->skip = T7_SKIP_BACKEND; return; }
+    LayoutStatus status = layout_geometry(&r->spec, &r->info);
+    if (status == LAYOUT_OK) {
+        r->code = malloc(r->info.bytes);
+        if (!r->code) { perror("malloc"); exit(1); }
+        status = layout_emit(&r->spec, order, r->code, r->info.bytes, &r->info);
+    }
+    if (status == LAYOUT_OK) status = layout_map(&r->spec, r->code, r->info.bytes, &r->map);
+    switch (status) {
+    case LAYOUT_OK:             r->skip = T7_MEASURED;     break;
+    case LAYOUT_UNSUPPORTED:    r->skip = T7_SKIP_BACKEND; break;
+    case LAYOUT_MAP_FAILED:     r->skip = T7_SKIP_MAP;     break;
+    case LAYOUT_PROTECT_FAILED: r->skip = T7_SKIP_PROTECT; break;
+    default:
+        fprintf(stderr, "Internal error: Test 7 layout N=%zu S=%zu P=%zu %s: %s\n",
+                r->spec.nodes, r->spec.spacing, r->spec.placement,
+                t7_kind_names[r->spec.kind], layout_status(status));
+        exit(1);
+    }
+}
+
+/* The pairs of one geometry's four rows (kinds in t7_kind_names order),
+ * control first: jump → taken, fill → not-taken. */
+static const int t7_pair_a[2] = { LAYOUT_JUMP, LAYOUT_FILL };
+static const int t7_pair_b[2] = { LAYOUT_TAKEN, LAYOUT_NOT_TAKEN };
+
+/* Prepares every row; both rows of a pair are measured or neither. */
+static void t7_prepare_all(T7Row *t, int n)
+{
+    size_t max_nodes = 1;
+    for (int i = 0; i < n; i++)
+        if (t[i].spec.nodes > max_nodes) max_nodes = t[i].spec.nodes;
+    size_t *order = malloc(max_nodes * sizeof *order);
+    if (!order) { perror("malloc"); exit(1); }
+    for (size_t i = 0; i < max_nodes; i++) order[i] = i;
+    for (int i = 0; i < n; i++) t7_prepare(&t[i], order);
+    free(order);
+    for (int k = 0; 2 * k < n; k++) {
+        T7Row *a = &t[(k / 2) * T7_KINDS + t7_pair_a[k % 2]];
+        T7Row *b = &t[(k / 2) * T7_KINDS + t7_pair_b[k % 2]];
+        if (a->skip == b->skip) continue;
+        const int reason = a->skip ? a->skip : b->skip;
+        layout_unmap(&a->map);
+        layout_unmap(&b->map);
+        a->skip = b->skip = reason;
+    }
+}
+
+static void t7_release(T7Row *t, int n)
+{
+    for (int i = 0; i < n; i++) {
+        layout_unmap(&t[i].map);
+        free(t[i].code);
+        t[i].code = NULL;
+    }
+}
+
+/* Measured rows get variant ids 0, 1, ... in grid order, skipped rows the
+ * ids after them; returns how many rows are measured. */
+static int t7_number(T7Row *t, int n)
+{
+    int next = 0;
+    for (int i = 0; i < n; i++)
+        if (t[i].skip == T7_MEASURED) t[i].variant = next++;
+    const int measured = next;
+    for (int i = 0; i < n; i++)
+        if (t[i].skip != T7_MEASURED) t[i].variant = next++;
+    return measured;
+}
+
+static void t7_params(const T7Row *r)
+{
+    const int v = r->variant;
+    const LayoutSpec *s = &r->spec;
+    log_param(v, "kind", (u64)s->kind);
+    log_param(v, "N", s->nodes);
+    log_param(v, "spacing", s->spacing);
+    log_param(v, "placement", s->placement);
+    log_param(v, "traversals", r->traversals);
+    if (r->code) {
+        u64 tested = 0;
+        u64 branches = 0;
+        if (layout_work(s, r->traversals, &tested, &branches) != LAYOUT_OK) {
+            fprintf(stderr, "Internal error: Test 7 work overflows\n");
+            exit(1);
+        }
+        const size_t len = layout_site_length(s->arch, s->kind);
+        const int executes = s->kind == LAYOUT_NOT_TAKEN || s->kind == LAYOUT_FILL;
+        log_param(v, "code_bytes", r->info.bytes);
+        log_param(v, "site_bytes", len);
+        log_param(v, "executed_padding", executes ? (u64)s->nodes * (s->spacing - len) : 0);
+        log_param(v, "generated_branches", branches);
+        log_param(v, "cross32_sites", t7_cross_sites(r, 32, 1));
+        log_param(v, "cross32_other", t7_cross_other(r));
+        log_param(v, "cross64_sites", t7_cross_sites(r, 64, 0));
+        log_param(v, "code_hash", fnv1a64(r->code, r->info.bytes));
+        log_param(v, "entry", (u64)(uintptr_t)r->map.base);
+    }
+    log_param(v, "skipped", r->skip != T7_MEASURED);
+    log_param(v, "reason", (u64)r->skip);
+}
+
+#if defined(__has_feature)
+#  if __has_feature(memory_sanitizer)
+#    include <sanitizer/msan_interface.h>
+#    define LAYOUT_UNPOISON(p, n) __msan_unpoison((p), (n))
+#  endif
+#endif
+#ifndef LAYOUT_UNPOISON
+#  define LAYOUT_UNPOISON(p, n) ((void)0)
+#endif
+#if defined(__clang__)
+/* Clang's -fsanitize=function reads a signature before indirect callees,
+ * which generated code does not have. */
+#  define LAYOUT_NO_FUNCTION_SANITIZER __attribute__((no_sanitize("function")))
+#else
+#  define LAYOUT_NO_FUNCTION_SANITIZER
+#endif
+
+/* Calls a mapped layout.  The only indirect call into generated code; its
+ * call and return are outside the layout's branch totals. */
+__attribute__((noinline)) LAYOUT_NO_FUNCTION_SANITIZER
+static u64 layout_chain(const LayoutMapping *m, u64 traversals)
+{
+    u64 r = m->call(traversals);
+    LAYOUT_UNPOISON(&r, sizeof r);   /* written by uninstrumented code */
+    return r;
+}
+
+/* Row labels and pair ratio labels; static because the variant and pair
+ * tables keep pointers to them. */
+static char t7_labels[T7_MAX_ROWS][40];
+static char t7_ratio_md[T7_MAX_ROWS / 2][48];
+static char t7_ratio_console[T7_MAX_ROWS / 2][56];
+
+static void t7_label(const T7Row *r, char *buf, size_t n)
+{
+    snprintf(buf, n, "N=%4zu S=%2zu P=%2zu %s", r->spec.nodes, r->spec.spacing,
+             r->spec.placement, t7_kind_names[r->spec.kind]);
+}
+
+/* Measures the pair a → b (jump → taken, fill → not-taken) of one geometry. */
+static int t7_measure_pair(const T7Row *a, const T7Row *b, ReportRow *rows, Work *works)
+{
+    ReportRow *ra = &rows[a->variant];
+    ReportRow *rb = &rows[b->variant];
+    works[a->variant].count = (u64)a->spec.nodes * a->traversals;
+    works[a->variant].unit = "site";
+    works[b->variant] = works[a->variant];
+    ra->work = &works[a->variant];
+    rb->work = &works[b->variant];
+    int pair = -1;
+    MEASURE_PAIR(ra->r, a->variant, layout_chain(&a->map, a->traversals),
+                 rb->r, b->variant, layout_chain(&b->map, b->traversals), pair);
+    check_results(a->variant, "Test 7 layout", a->traversals);
+    check_results(b->variant, "Test 7 layout", b->traversals);
+    return pair;
+}
+
+/* One curve cell: num / den with three decimals, or "–". */
+static void t7_cell(char *buf, size_t n, int has, u64 num, u64 den)
+{
+    if (has && den) snprintf(buf, n, "%.3f", (double)num / (double)den);
+    else snprintf(buf, n, "–");
+}
+
+/* The throughput table: per measured row, cycles per site and sites per
+ * cycle of its median trial. */
+static void t7_curve(FILE *report, const T7Row *t, int n, const ReportRow *rows)
+{
+    printf("\n  Throughput by layout:\n  %-30s %-9s %5s %3s %3s %10s %12s %12s\n",
+           "Variant", "Kind", "N", "S", "P", "Code bytes", "Cycles/site", "Sites/cycle");
+    if (report)
+        fprintf(report, T7_CURVE "\n\n"
+                        "| Variant | Kind | N | S | P | Code bytes | Cycles/site | Sites/cycle |\n"
+                        "|---|---|---:|---:|---:|---:|---:|---:|\n");
+    for (int i = 0; i < n; i++) {
+        const T7Row *r = &t[i];
+        if (r->skip != T7_MEASURED) continue;
+        const ReportRow *row = &rows[r->variant];
+        const int has = result_has(&row->r, CTR_CYCLES);
+        const u64 cycles = row->r.counts[CTR_CYCLES];
+        const u64 sites = row->work->count;
+        char cps[32];
+        char spc[32];
+        t7_cell(cps, sizeof cps, has, cycles, sites);
+        t7_cell(spc, sizeof spc, has, sites, cycles);
+        printf("  %-30s %-9s %5zu %3zu %3zu %10zu %12s %12s\n", row->label,
+               t7_kind_names[r->spec.kind], r->spec.nodes, r->spec.spacing,
+               r->spec.placement, r->info.bytes, cps, spc);
+        if (report) {
+            fputs("| ", report);
+            fputs_collapsed(report, row->label);
+            fprintf(report, " | %s | %zu | %zu | %zu | %zu | %s | %s |\n",
+                    t7_kind_names[r->spec.kind], r->spec.nodes, r->spec.spacing,
+                    r->spec.placement, r->info.bytes, cps, spc);
+        }
+    }
+    if (report) fputc('\n', report);
+}
+
+static void t7_notes(FILE *report)
+{
+    static const char *const notes[] = {
+        "Construction: flags are set once per traversal, just before site 0 (test edx,edx; "
+        "cmp xzr,xzr on AArch64); each traversal ends with a counter update and two closure "
+        "branches. Taken kinds skip their padding, not-taken and fill execute it as nops; on "
+        "x86 jump sites are 5 bytes, the others 6.",
+        "Placement: generated code has no assembler padding; the export counts the site "
+        "instructions that cross or end on 32-byte boundaries (the x86 JCC-erratum condition) "
+        "or cross 64-byte lines.",
+        "These rates describe this construction on this machine: few misses do not rule out "
+        "fetch or target-delivery limits, sites per cycle is not a port count, and code bytes "
+        "label bodies that may exceed an instruction or decoded-op cache.",
+    };
+    for (size_t i = 0; i < sizeof notes / sizeof notes[0]; i++) {
+        printf("  → %s\n", notes[i]);
+        if (report) fprintf(report, "_%s_\n\n", notes[i]);
+    }
+}
+
+/* Registers the skipped rows (after the measured ones) and says why. */
+static void t7_emit_skipped(FILE *report, const T7Row *t, int n)
+{
+    static const Work none = { 0, "site" };
+    static const char *const why[] = {
+        "", "generated code cannot run on this system",
+        "the executable mapping failed", "making the mapping executable failed"
+    };
+    int count[4] = { 0, 0, 0, 0 };
+    for (int i = 0; i < n; i++) {
+        if (t[i].skip == T7_MEASURED) continue;
+        log_variant(t[i].variant, t7_labels[i], &none);
+        t7_params(&t[i]);
+        count[t[i].skip]++;
+    }
+    for (int k = 1; k < 4; k++) {
+        if (!count[k]) continue;
+        printf("  → Skipped: %d layouts (%s)\n", count[k], why[k]);
+        if (report) fprintf(report, "_Skipped: %d layouts (%s)._\n\n", count[k], why[k]);
+    }
+}
+
+static void run_test7(FILE *report)
+{
+    seed_test(7);   /* no random input; kept for the convention */
+    const T7Profile *p = &t7_profiles[profile];
+    T7Row *t = calloc(T7_MAX_ROWS, sizeof *t);
+    if (!t) { perror("calloc"); exit(1); }
+    const int n = t7_rows(p, t);
+    t7_prepare_all(t, n);
+    const int measured = t7_number(t, n);
+    printf("TEST 7 — Branch Throughput  (%s profile: %d rows, %d measured, %" PRIu64
+           " site executions per row)\n", profile_names[profile], n, measured, p->budget);
+    printf("  %s\n\n", T7_DESC);
+
+    ReportRow *rows = calloc((size_t)(measured ? measured : 1), sizeof *rows);
+    Work *works = calloc((size_t)(measured ? measured : 1), sizeof *works);
+    int *pairs = calloc((size_t)n / 2 + 1, sizeof *pairs);
+    if (!rows || !works || !pairs) { perror("calloc"); exit(1); }
+    for (int i = 0; i < n; i++) {
+        t7_label(&t[i], t7_labels[i], sizeof t7_labels[i]);
+        if (t[i].skip == T7_MEASURED) rows[t[i].variant].label = t7_labels[i];
+    }
+    for (int k = 0; 2 * k < n; k++) {
+        const T7Row *a = &t[(k / 2) * T7_KINDS + t7_pair_a[k % 2]];
+        const T7Row *b = &t[(k / 2) * T7_KINDS + t7_pair_b[k % 2]];
+        pairs[k] = a->skip == T7_MEASURED ? t7_measure_pair(a, b, rows, works) : -1;
+    }
+    for (int i = 0; i < n; i++)
+        if (t[i].skip == T7_MEASURED) t7_params(&t[i]);
+    if (measured) emit_rows(report, T7_TITLE, T7_DESC, rows, measured, &works[0]);
+    else if (report) fprintf(report, "### %s\n\n%s\n\n", T7_TITLE, T7_DESC);
+    t7_emit_skipped(report, t, n);
+    printf("\n");
+    for (int k = 0; 2 * k < n; k++) {
+        if (pairs[k] < 0) continue;
+        const LayoutSpec *s = &t[(k / 2) * T7_KINDS].spec;
+        snprintf(t7_ratio_md[k], sizeof t7_ratio_md[k], "N=%zu S=%zu P=%zu: %s vs %s",
+                 s->nodes, s->spacing, s->placement, t7_kind_names[t7_pair_b[k % 2]],
+                 t7_kind_names[t7_pair_a[k % 2]]);
+        snprintf(t7_ratio_console[k], sizeof t7_ratio_console[k], "  %.47s: ", t7_ratio_md[k]);
+        emit_pair_ratio(report, t7_ratio_console[k], t7_ratio_md[k], pairs[k], "");
+    }
+    if (measured) t7_curve(report, t, n, rows);
+    t7_notes(report);
+    t7_release(t, n);
+    free(t);
+    free(rows);
+    free(works);
+    free(pairs);
+    printf("\n");
+}
+
 /* Each test's identity in the export: test numbers are reused across
  * revisions (Test 6 was Correlation Distance up to revision 3), so the id
  * says which test a number means. */
@@ -3236,6 +4055,7 @@ static const TestDesc test_descs[] = {
     { "branch-vs-branchless", 1, "Test 4 — Branch vs. Branchless" },
     { "pattern-matrix",       1, "Test 5 — Pattern Learnability Matrix" },
     { "loop-exits",           1, "Test 6 — Loop Exits"            },
+    { "branch-throughput",    1, "Test 7 — Branch Throughput"     },
 };
 CHECK_LEN(test_descs_len_check, test_descs, NUM_TESTS);
 
@@ -3250,6 +4070,7 @@ static int test_streams(int n)
         6,                    /* Test 4: three pairs */
         0,                    /* Test 5: counted below, per profile */
         0,                    /* Test 6: counted below, per profile */
+        0,                    /* Test 7: counted below, per profile */
     };
     if (n == 5) {   /* every measured row is one stream (the pair's two included) */
         T5Row rows[T5_MAX_ROWS];
@@ -3260,6 +4081,8 @@ static int test_streams(int n)
         T6Row rows[T6_MAX_ROWS];
         return t6_rows(rows);
     }
+    if (n == 7)   /* every row is one pair member, one stream */
+        return t7_count(&t7_profiles[profile]);
     return streams[n - 1];
 }
 
@@ -3269,7 +4092,7 @@ static int test_selected(int n)
 }
 
 /* ─────────────────────────────────────────────────────────────────────────
- * JSON Lines export (--json), schema 1
+ * JSON Lines export (--json), schema 2
  *
  * One object per line: a meta record, then the kernel, variant, trial and
  * pair records.  Written after all tests from the measurement log, so every
@@ -3316,6 +4139,9 @@ static const KernelDesc kernel_descs[] = {
     { KERNEL(dispatch_indexed, 1, "c"),           "call",  0, 1, 2, NULL,           "3"   },
     { KERNEL(loop_exit, 1, KERNEL_BACKEND),       "iter",  0, 0, 1, NULL,           "6"   },
     { KERNEL(loop_exit_body2, 1, KERNEL_BACKEND), "iter",  0, 0, 1, NULL,           "6"   },
+    /* Calls generated code (Test 7); its sites are checked by the emitter's
+     * validator and check_layout.py, not by check_kernels.sh. */
+    { KERNEL(layout_chain, 1, LAYOUT_BACKEND),    "site",  -1, -1, -1, NULL,        "7"   },
 };
 #undef KERNEL
 
@@ -3554,7 +4380,7 @@ static void write_meta(FILE *f)
             strstr(BUILD_FLAGS, "mbranches-within-32B-boundaries") ? "jcc-32B" : "undeclared",
             base_seed);
     fputs(",\"site_stats_version\":1,\"prng\":\"xorshift64-13-7-17/splitmix64-v1\","
-          "\"profile_revision\":1", f);
+          "\"profile_revision\":2", f);
     fprintf(f, ",\"t5_min_execs\":%" PRIu64 ",\"t5_point_budget\":%" PRIu64,
             t5_profiles[profile].min_execs, t5_profiles[profile].budget);
     write_tests_meta(f);
@@ -3834,16 +4660,16 @@ static void print_usage(const char *prog)
            "                       train once before each trial; Test 5 instead trains\n"
            "                       exact complete-period exposure\n"
            "  -t, --test <N>       run only test N (1–%d); repeat to run several\n"
-           "                       (default: tests 1–4; tests 5–6 run only when selected)\n"
-           "      --hard           run all tests, including the hard tests 5 and 6\n"
+           "                       (default: tests 1–4; tests 5–7 run only when selected)\n"
+           "      --hard           run all tests, including the hard tests 5–7\n"
            "      --size <N>       elements per array (tests 1/2/4) and calls per\n"
            "                       trial (test 3); K/M suffixes allowed\n"
-           "                       (default: %u = 4M, max: %lu = 1024M); tests 5\n"
-           "                       and 6 take their sizes from --profile\n"
+           "                       (default: %u = 4M, max: %lu = 1024M); tests 5–7\n"
+           "                       take their sizes from --profile\n"
            "      --reps <N>       passes over the array per trial, tests 1/2/4\n"
            "                       (default: %u, max: %lu)\n"
-           "      --profile <P>    quick, standard or research: the grids of tests 5\n"
-           "                       and 6 (default: standard)\n"
+           "      --profile <P>    quick, standard or research: the grids of tests 5–7\n"
+           "                       (default: standard)\n"
            "      --json <file>    write every trial and summary as JSON Lines (schema 2)\n"
            "      --cpu <N>        pin the benchmark to CPU N (0–1023) before measuring\n"
            "      --seed <N>       base seed for all test inputs (default: 16045690984503054900)\n"
@@ -4071,7 +4897,7 @@ static void write_report_header(FILE *report, const char *tests_list)
                         "run (Test 5: exact complete-period exposure); paired variants "
                         "alternate AB/BA. Range is the fastest–slowest trial._\n\n", trials);
     if (hard_selected)
-        fprintf(report, "_All tests were run (--hard), including the hard tests 5 and 6._\n\n");
+        fprintf(report, "_All tests were run (--hard), including the hard tests 5–7._\n\n");
     else if (tests_selected)
         fprintf(report, "_Only test(s) %s were run._\n\n", tests_list);
     if (affinity_status == AFF_PINNED)
@@ -4177,6 +5003,7 @@ static void run_selected_tests(FILE *report)
     if (test_selected(4)) { start_test(4); run_test4(report); }
     if (test_selected(5)) { start_test(5); run_test5(report); }
     if (test_selected(6)) { start_test(6); run_test6(report); }
+    if (test_selected(7)) { start_test(7); run_test7(report); }
 }
 
 /* After a result mismatch (sanity_failed), says so where the numbers are
@@ -4250,331 +5077,3 @@ int main(int argc, char **argv)
 }
 
 /* Stage 4 development foundation. Not compiled into revision-4 runs. */
-#ifdef BRANCH_BENCH_LAYOUT_DEV
-#if defined(__linux__) && defined(__ELF__) && defined(__LP64__) && \
-    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && \
-    (defined(__x86_64__) || defined(__aarch64__))
-#  include <sys/mman.h>
-#  define LAYOUT_EXEC 1
-#else
-#  define LAYOUT_EXEC 0
-#endif
-#ifndef LAYOUT_MMAP
-#  define LAYOUT_MMAP mmap
-#  define LAYOUT_MPROTECT mprotect
-#  define LAYOUT_MUNMAP munmap
-#endif
-
-enum { LAYOUT_X86 = 1, LAYOUT_ARM = 2 };
-enum { LAYOUT_JUMP = 0, LAYOUT_TAKEN = 1, LAYOUT_NOT_TAKEN = 2 };
-typedef enum {
-    LAYOUT_OK, LAYOUT_CONFIG, LAYOUT_ORDER, LAYOUT_RANGE, LAYOUT_BYTES,
-    LAYOUT_MEMORY, LAYOUT_UNSUPPORTED, LAYOUT_MAP_FAILED, LAYOUT_PROTECT_FAILED
-} LayoutStatus;
-#define LAYOUT_MAX_NODES 32768u
-#define LAYOUT_MAX_BYTES (3u << 20)
-typedef struct {
-    int arch, kind;
-    size_t nodes, spacing, placement;
-} LayoutSpec;
-typedef struct {
-    size_t nodes_offset, setup, tail, exit, bytes;
-} LayoutInfo;
-typedef struct {
-    void *base;
-    size_t extent;
-    u64 (*call)(u64);
-} LayoutMapping;
-
-static const char *layout_status(LayoutStatus status)
-{
-    static const char *const names[] = {
-        "ok", "invalid-config", "invalid-order", "displacement-range", "invalid-bytes",
-        "allocation-failed", "unsupported-backend", "mapping-failed", "protection-failed"
-    };
-    return names[status];
-}
-
-static LayoutStatus layout_geometry(const LayoutSpec *s, LayoutInfo *g)
-{
-    if ((s->arch != LAYOUT_X86 && s->arch != LAYOUT_ARM) ||
-        s->kind < LAYOUT_JUMP || s->kind > LAYOUT_NOT_TAKEN ||
-        !s->nodes || s->nodes > LAYOUT_MAX_NODES ||
-        s->spacing < 8 || s->spacing > 64 || s->placement > 63 ||
-        (s->arch == LAYOUT_ARM && (s->spacing % 4 || s->placement % 4)))
-        return LAYOUT_CONFIG;
-    g->nodes_offset = 64 + s->placement;
-    g->setup = g->nodes_offset - (s->arch == LAYOUT_X86 ? 2 : 4);
-    const size_t tail_size = s->arch == LAYOUT_X86 ? 18 : 20;
-    if (s->nodes > (SIZE_MAX - g->nodes_offset - tail_size) / s->spacing)
-        return LAYOUT_RANGE;
-    g->tail = g->nodes_offset + s->nodes * s->spacing;
-    g->bytes = g->tail + tail_size;
-    g->exit = g->bytes - (s->arch == LAYOUT_X86 ? 1 : 4);
-    return g->bytes <= LAYOUT_MAX_BYTES ? LAYOUT_OK : LAYOUT_RANGE;
-}
-
-/* Explicit little-endian access works on either emitting host. */
-static void layout_put32(u8 *p, uint32_t value)
-{
-    for (unsigned i = 0; i < 4; i++) p[i] = (u8)(value >> (8 * i));
-}
-
-static uint32_t layout_get32(const u8 *p)
-{
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
-static LayoutStatus layout_branch(u8 *data, int arch, size_t at, size_t target, int kind)
-{
-    if (at > LAYOUT_MAX_BYTES || target > LAYOUT_MAX_BYTES) return LAYOUT_RANGE;
-    const int length = kind == LAYOUT_JUMP ? 5 : 6;
-    int64_t delta = (int64_t)target - (int64_t)at;
-    if (arch == LAYOUT_X86) {
-        delta -= length;
-        if (delta < INT32_MIN || delta > INT32_MAX) return LAYOUT_RANGE;
-        if (kind == LAYOUT_JUMP) data[at] = 0xe9;
-        else { data[at] = 0x0f; data[at + 1] = kind == LAYOUT_TAKEN ? 0x84 : 0x85; }
-        layout_put32(data + at + length - 4, (uint32_t)delta);
-    } else {
-        const unsigned bits = kind == LAYOUT_JUMP ? 26 : 19;
-        const int64_t limit = (int64_t)1 << (bits - 1);
-        if (delta % 4 || delta / 4 < -limit || delta / 4 >= limit) return LAYOUT_RANGE;
-        const uint32_t imm = (uint32_t)(delta / 4) & (((uint32_t)1 << bits) - 1);
-        const uint32_t code = kind == LAYOUT_JUMP ? 0x14000000u | imm :
-                              0x54000000u | (imm << 5) | (kind == LAYOUT_TAKEN ? 0 : 1);
-        layout_put32(data + at, code);
-    }
-    return LAYOUT_OK;
-}
-
-static LayoutStatus layout_check_order(const LayoutSpec *s, const size_t *order)
-{
-    if (!order || order[0] != 0) return LAYOUT_ORDER;
-    u8 *seen = calloc(s->nodes, 1);
-    if (!seen) return LAYOUT_MEMORY;
-    LayoutStatus status = LAYOUT_OK;
-    for (size_t i = 0; i < s->nodes; i++) {
-        if (order[i] >= s->nodes || seen[order[i]] ||
-            (s->kind == LAYOUT_NOT_TAKEN && order[i] != i)) {
-            status = LAYOUT_ORDER;
-            break;
-        }
-        seen[order[i]] = 1;
-    }
-    free(seen);
-    return status;
-}
-
-static LayoutStatus layout_emit_ends(const LayoutSpec *s, const LayoutInfo *g, u8 *data)
-{
-    LayoutStatus status;
-    if (s->arch == LAYOUT_X86) {
-        static const u8 header[] = {
-            0xf3,0x0f,0x1e,0xfa, 0x31,0xc0, 0x48,0x85,0xff,
-            0x0f,0x85,5,0,0,0, 0xe9,0,0,0,0, 0x31,0xd2, 0xe9,0,0,0,0
-        };
-        static const u8 tail[] = {
-            0x48,0xff,0xc0, 0x48,0xff,0xcf, 0x0f,0x84,5,0,0,0, 0xe9,0,0,0,0, 0xc3
-        };
-        memcpy(data, header, sizeof header);
-        memcpy(data + g->tail, tail, sizeof tail);
-        data[g->setup] = 0x85; data[g->setup + 1] = 0xd2; /* test edx,edx */
-        status = layout_branch(data, s->arch, 15, g->exit, LAYOUT_JUMP);
-        if (status == LAYOUT_OK) status = layout_branch(data, s->arch, 22, g->setup, LAYOUT_JUMP);
-        if (status == LAYOUT_OK) status = layout_branch(data, s->arch, g->tail + 12, g->setup, LAYOUT_JUMP);
-    } else {
-        static const uint32_t header[] = {
-            0xd503245fu, 0xaa0003e1u, 0xd2800000u, 0xb5000041u, 0x14000000u, 0x14000000u
-        }; /* bti c; mov x1,x0; mov x0,0; cbnz x1,+8; b exit; b setup */
-        static const uint32_t tail[] = {
-            0x91000400u, 0xf1000421u, 0x54000040u, 0x14000000u, 0xd65f03c0u
-        }; /* add x0,1; subs x1,1; b.eq exit; b setup; ret */
-        for (size_t i = 0; i < sizeof header / sizeof header[0]; i++) layout_put32(data + 4 * i, header[i]);
-        for (size_t i = 0; i < sizeof tail / sizeof tail[0]; i++) layout_put32(data + g->tail + 4 * i, tail[i]);
-        layout_put32(data + g->setup, 0xeb1f03ffu); /* cmp xzr,xzr: ready Z=1 */
-        status = layout_branch(data, s->arch, 16, g->exit, LAYOUT_JUMP);
-        if (status == LAYOUT_OK) status = layout_branch(data, s->arch, 20, g->setup, LAYOUT_JUMP);
-        if (status == LAYOUT_OK) status = layout_branch(data, s->arch, g->tail + 12, g->setup, LAYOUT_JUMP);
-    }
-    return status;
-}
-
-static LayoutStatus layout_emit(const LayoutSpec *s, const size_t *order,
-                                u8 *data, size_t capacity, LayoutInfo *info)
-{
-    LayoutInfo g;
-    LayoutStatus status = layout_geometry(s, &g);
-    if (status != LAYOUT_OK) return status;
-    if (!data || capacity < g.bytes) return LAYOUT_RANGE;
-    status = layout_check_order(s, order);
-    if (status != LAYOUT_OK) return status;
-    if (s->arch == LAYOUT_X86) memset(data, 0x90, g.bytes);
-    else for (size_t i = 0; i < g.bytes; i += 4) layout_put32(data + i, 0xd503201fu);
-    status = layout_emit_ends(s, &g, data);
-    for (size_t i = 0; i < s->nodes && status == LAYOUT_OK; i++) {
-        const size_t target = i + 1 == s->nodes ? g.tail : g.nodes_offset + order[i + 1] * s->spacing;
-        status = layout_branch(data, s->arch, g.nodes_offset + order[i] * s->spacing, target, s->kind);
-    }
-    if (status == LAYOUT_OK) *info = g;
-    return status;
-}
-
-/* Restricted decoder: separate from the encoder, including signed offsets.
- * No arbitrary instruction can reach execution through this validator. */
-static size_t layout_target(const u8 *data, int arch, size_t at, int kind)
-{
-    uint32_t raw;
-    unsigned bits;
-    size_t origin;
-    if (arch == LAYOUT_X86) {
-        const size_t length = kind == LAYOUT_JUMP ? 5 : 6;
-        if (kind == LAYOUT_JUMP) { if (data[at] != 0xe9) return SIZE_MAX; }
-        else if (data[at] != 0x0f || data[at + 1] != (kind == LAYOUT_TAKEN ? 0x84 : 0x85)) return SIZE_MAX;
-        raw = layout_get32(data + at + length - 4);
-        bits = 32;
-        origin = at + length;
-    } else {
-        const uint32_t code = layout_get32(data + at);
-        if (kind == LAYOUT_JUMP) {
-            if ((code & 0xfc000000u) != 0x14000000u) return SIZE_MAX;
-            raw = code & 0x03ffffffu; bits = 26;
-        } else {
-            if ((code & 0xff00001fu) != (kind == LAYOUT_TAKEN ? 0x54000000u : 0x54000001u)) return SIZE_MAX;
-            raw = (code >> 5) & 0x7ffffu; bits = 19;
-        }
-        origin = at;
-    }
-    const int64_t signed_value = (raw & ((uint32_t)1 << (bits - 1))) ?
-        (int64_t)raw - ((int64_t)1 << bits) : (int64_t)raw;
-    const int64_t target = (int64_t)origin + signed_value * (arch == LAYOUT_ARM ? 4 : 1);
-    return target < 0 || target > LAYOUT_MAX_BYTES ? SIZE_MAX : (size_t)target;
-}
-
-static int layout_padding(const u8 *data, size_t first, size_t end, int arch)
-{
-    if (arch == LAYOUT_X86) {
-        for (size_t i = first; i < end; i++) if (data[i] != 0x90) return 0;
-    } else {
-        for (size_t i = first; i < end; i += 4) if (layout_get32(data + i) != 0xd503201fu) return 0;
-    }
-    return 1;
-}
-
-static int layout_valid_ends(const LayoutSpec *s, const LayoutInfo *g, const u8 *data)
-{
-    if (s->arch == LAYOUT_X86) {
-        static const u8 first[] = {0xf3,0x0f,0x1e,0xfa,0x31,0xc0,0x48,0x85,0xff};
-        static const u8 close[] = {0x48,0xff,0xc0,0x48,0xff,0xcf};
-        if (memcmp(data, first, sizeof first) || data[20] != 0x31 || data[21] != 0xd2 ||
-            data[g->setup] != 0x85 || data[g->setup + 1] != 0xd2 ||
-            memcmp(data + g->tail, close, sizeof close) || data[g->exit] != 0xc3 ||
-            layout_target(data, s->arch, 9, LAYOUT_NOT_TAKEN) != 20 ||
-            layout_target(data, s->arch, 15, LAYOUT_JUMP) != g->exit ||
-            layout_target(data, s->arch, 22, LAYOUT_JUMP) != g->setup ||
-            layout_target(data, s->arch, g->tail + 6, LAYOUT_TAKEN) != g->exit ||
-            !layout_padding(data, 27, g->setup, s->arch)) return 0;
-    } else {
-        if (layout_get32(data) != 0xd503245fu || layout_get32(data + 4) != 0xaa0003e1u ||
-            layout_get32(data + 8) != 0xd2800000u || layout_get32(data + 12) != 0xb5000041u ||
-            layout_get32(data + g->setup) != 0xeb1f03ffu ||
-            layout_get32(data + g->tail) != 0x91000400u ||
-            layout_get32(data + g->tail + 4) != 0xf1000421u ||
-            layout_get32(data + g->exit) != 0xd65f03c0u ||
-            layout_target(data, s->arch, 16, LAYOUT_JUMP) != g->exit ||
-            layout_target(data, s->arch, 20, LAYOUT_JUMP) != g->setup ||
-            layout_target(data, s->arch, g->tail + 8, LAYOUT_TAKEN) != g->exit ||
-            !layout_padding(data, 24, g->setup, s->arch)) return 0;
-    }
-    return layout_target(data, s->arch, g->tail + 12, LAYOUT_JUMP) == g->setup;
-}
-
-static LayoutStatus layout_validate(const LayoutSpec *s, const u8 *data, size_t bytes)
-{
-    LayoutInfo g;
-    LayoutStatus status = layout_geometry(s, &g);
-    if (status != LAYOUT_OK) return status;
-    if (!data || bytes != g.bytes || !layout_valid_ends(s, &g, data)) return LAYOUT_BYTES;
-    u8 *seen = calloc(s->nodes, 1);
-    if (!seen) return LAYOUT_MEMORY;
-    size_t at = g.nodes_offset;
-    status = LAYOUT_BYTES;
-    for (size_t step = 0; step < s->nodes; step++) {
-        if (at < g.nodes_offset || at >= g.tail || (at - g.nodes_offset) % s->spacing) break;
-        const size_t node = (at - g.nodes_offset) / s->spacing;
-        if (seen[node]) break;
-        seen[node] = 1;
-        const size_t length = s->arch == LAYOUT_ARM ? 4 : (s->kind == LAYOUT_JUMP ? 5 : 6);
-        const size_t target = layout_target(data, s->arch, at, s->kind);
-        if (!layout_padding(data, at + length, at + s->spacing, s->arch)) break;
-        if (s->kind == LAYOUT_NOT_TAKEN && target != at + s->spacing) break;
-        at = target;
-        if (step + 1 == s->nodes && at == g.tail) status = LAYOUT_OK;
-    }
-    free(seen);
-    return status;
-}
-
-/* Generated-code totals include guard, entry routing, loop closure and ret,
- * but exclude the caller's indirect call and timer/perf wrapper. */
-static LayoutStatus layout_work(const LayoutSpec *s, u64 traversals, u64 *tested, u64 *branches)
-{
-    LayoutInfo g;
-    LayoutStatus status = layout_geometry(s, &g);
-    if (status != LAYOUT_OK) return status;
-    if (traversals > (UINT64_MAX - 2) / ((u64)s->nodes + 2)) return LAYOUT_RANGE;
-    *tested = (u64)s->nodes * traversals;
-    *branches = traversals ? ((u64)s->nodes + 2) * traversals + 2 : 3;
-    return LAYOUT_OK;
-}
-
-static int layout_native(int arch)
-{
-#if LAYOUT_EXEC && defined(__x86_64__)
-    return arch == LAYOUT_X86;
-#elif LAYOUT_EXEC && defined(__aarch64__)
-    return arch == LAYOUT_ARM;
-#else
-    (void)arch;
-    return 0;
-#endif
-}
-
-static LayoutStatus layout_map(const LayoutSpec *s, const u8 *data, size_t bytes, LayoutMapping *m)
-{
-    memset(m, 0, sizeof *m);
-    LayoutStatus status = layout_validate(s, data, bytes);
-    if (status != LAYOUT_OK) return status;
-    if (!layout_native(s->arch)) return LAYOUT_UNSUPPORTED;
-#if LAYOUT_EXEC
-    const long page_size = sysconf(_SC_PAGESIZE);
-    if (page_size <= 0 || bytes > SIZE_MAX - ((size_t)page_size - 1) || sizeof m->call != sizeof m->base)
-        return LAYOUT_UNSUPPORTED;
-    const size_t extent = ((bytes + (size_t)page_size - 1) / (size_t)page_size) * (size_t)page_size;
-    void *base = LAYOUT_MMAP(NULL, extent, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (base == MAP_FAILED) return LAYOUT_MAP_FAILED;
-    if (!base) { LAYOUT_MUNMAP(base, extent); return LAYOUT_MAP_FAILED; }
-    memcpy(base, data, bytes);
-    status = layout_validate(s, base, bytes);
-    if (status == LAYOUT_OK) {
-        __builtin___clear_cache((char *)base, (char *)base + bytes);
-        if (LAYOUT_MPROTECT(base, extent, PROT_READ | PROT_EXEC)) status = LAYOUT_PROTECT_FAILED;
-    }
-    if (status != LAYOUT_OK) { LAYOUT_MUNMAP(base, extent); return status; }
-    m->base = base; m->extent = extent;
-    memcpy(&m->call, &base, sizeof m->call);
-    return LAYOUT_OK;
-#else
-    return LAYOUT_UNSUPPORTED;
-#endif
-}
-
-static void layout_unmap(LayoutMapping *m)
-{
-#if LAYOUT_EXEC
-    if (m->base) LAYOUT_MUNMAP(m->base, m->extent);
-#endif
-    memset(m, 0, sizeof *m);
-}
-#endif /* BRANCH_BENCH_LAYOUT_DEV */

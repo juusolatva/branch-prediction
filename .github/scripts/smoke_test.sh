@@ -1,6 +1,6 @@
 #!/bin/sh
 # Runs a branch_bench binary through every command-line path with small
-# sizes: the default tests, the opt-in tests 5 and 6 and their size rules,
+# sizes: the default tests, the opt-in tests 5-7 and their size rules,
 # --hard, each option in short and long form, the report file and invalid
 # input.  Checks exit codes only, never timings.  Used for the
 # sanitizer and coverage builds.
@@ -70,7 +70,7 @@ expect 0 -t 3 --seed 7 --size 4K --reps 1
 expect 0 -t 3 --seed 0x1f --size 4K --reps 1
 expect 0 -t 3 --seed 010 --size 4K --reps 1
 expect 0 -t 1 --size 4K --reps 1 -o "$dir/rev.md"
-grep -q '^_Benchmark revision 4._$' "$dir/rev.md" || { echo "FAIL rev.md lacks the revision line"; fail=1; }
+grep -q '^_Benchmark revision 5._$' "$dir/rev.md" || { echo "FAIL rev.md lacks the revision line"; fail=1; }
 # Test 5 is opt-in; its grid comes from --profile, not --size.
 # Test 4 first: fake_perf.so fails the first and third counter reads, and its
 # four measurements absorb them, so every Test 5 row gets counts.
@@ -88,7 +88,14 @@ expect 0 -t 2 --size 16 --reps 1
 expect 0 -t 4 -t 6 --profile quick $small -o "$dir/t6.md"
 grep -q '^| C= 16 |' "$dir/t6.md" || { echo "FAIL t6.md lacks Test 6's table"; fail=1; }
 grep -q '^_Construction: one inner loop branch' "$dir/t6.md" || { echo "FAIL t6.md lacks the construction note"; fail=1; }
-# --hard runs all six tests, also next to -t, and says so.
+# Test 7 is opt-in; its layouts come from --profile.  Test 4 first, as for
+# Test 5, so the shim's failed counter reads do not land on Test 7.
+# shellcheck disable=SC2086
+expect 0 -t 4 -t 7 --profile quick $small -o "$dir/t7.md"
+grep -q '^| N= 64 S= 8 P= 0 not-taken |' "$dir/t7.md" || { echo "FAIL t7.md lacks Test 7's table"; fail=1; }
+grep -q '^\*\*N=64 S=8 P=0: not-taken vs fill:\*\* ' "$dir/t7.md" || { echo "FAIL t7.md lacks a Test 7 ratio"; fail=1; }
+grep -q '^_Construction: flags are set once per traversal' "$dir/t7.md" || { echo "FAIL t7.md lacks the construction note"; fail=1; }
+# --hard runs all seven tests, also next to -t, and says so.
 # shellcheck disable=SC2086
 expect 0 --hard $small -o "$dir/hard.md"
 grep -q '(all, with --hard)' "$dir/stdout" || { echo "FAIL --hard banner lacks its tests line"; fail=1; }
@@ -97,7 +104,7 @@ expect 0 --hard -t 2 --size 4K --reps 1 -o "$dir/hard2.md"
 # test's streams × 99 trials before the test, so it must never fill up.
 expect 0 --hard -n 99 --profile quick --size 64K --reps 2 --json "$dir/max.jsonl"
 for f in hard.md hard2.md; do
-    for t in 1 2 3 4 5 6; do
+    for t in 1 2 3 4 5 6 7; do
         grep -q "^### Test $t " "$dir/$f" || { echo "FAIL $f lacks Test $t"; fail=1; }
     done
     grep -q 'All tests were run (--hard)' "$dir/$f" || { echo "FAIL $f lacks the --hard note"; fail=1; }
@@ -109,7 +116,7 @@ for t in 1 2 3 4; do
     grep -q "^### Test $t " "$dir/report.md" || { echo "FAIL report.md lacks Test $t"; fail=1; }
 done
 # ... and only those: the default run leaves out the opt-in tests.
-if grep -q '^### Test [56] ' "$dir/report.md"; then
+if grep -q '^### Test [567] ' "$dir/report.md"; then
     echo "FAIL default report.md contains an opt-in test"; fail=1
 fi
 # ... and describe the training and pairing protocol when trials > 1.
@@ -198,6 +205,23 @@ elif grep -q '^FAIL Test 6 loop curve C= 16: Misses/loop' "$dir/check.out"; then
 else
     echo "FAIL check_export.py failed for another reason:"; cat "$dir/check.out"; fail=1
 fi
+# Test 7's throughput table is rebuilt from the export; a changed cell must
+# be caught (none without the cycle counter).
+# shellcheck disable=SC2086
+expect 0 -t 4 -t 7 --profile quick $small -o "$dir/t7j.md" --json "$dir/t7.jsonl"
+export_ok "$dir/t7.jsonl" --report "$dir/t7j.md"
+awk '/^\*\*Throughput by layout:\*\*/ { table = 1 }
+     table && /^\| N= 64 S= 8 P= 0 jump \|/ && $(NF - 3) != "–" { $(NF - 3) = "9.999" }
+     { print }' "$dir/t7j.md" > "$dir/t7bad.md"
+if cmp -s "$dir/t7j.md" "$dir/t7bad.md"; then
+    echo "skip corrupted-throughput case: no cycle counter"
+elif python3 "$check_export" "$dir/t7.jsonl" --report "$dir/t7bad.md" > "$dir/check.out" 2>&1; then
+    echo "FAIL check_export.py accepted a corrupted throughput table"; fail=1
+elif grep -q '^FAIL Test 7 throughput N= 64 S= 8 P= 0 jump: Cycles/site' "$dir/check.out"; then
+    echo "ok   check_export.py rejects a corrupted throughput table"
+else
+    echo "FAIL check_export.py failed for another reason:"; cat "$dir/check.out"; fail=1
+fi
 # Selecting more tests does not change Test 3's input; --seed does.
 expect 0 -t 3 --size 4K --reps 1 --json "$dir/a.jsonl"
 expect 0 -t 1 -t 3 --size 4K --reps 1 --json "$dir/b.jsonl"
@@ -210,6 +234,9 @@ export_ok "$dir/a.jsonl" --different-results "$dir/c.jsonl" --test 3
 expect 0 -t 6 --profile quick --json "$dir/t6-a.jsonl"
 expect 0 -t 1 -t 6 --profile quick --size 64K --reps 2 --json "$dir/t6-b.jsonl"
 export_ok "$dir/t6-a.jsonl" --same-results "$dir/t6-b.jsonl" --test 6
+expect 0 -t 7 --profile quick --json "$dir/t7-a.jsonl"
+expect 0 -t 1 -t 7 --profile quick --size 64K --reps 2 --json "$dir/t7-b.jsonl"
+export_ok "$dir/t7-a.jsonl" --same-results "$dir/t7-b.jsonl" --test 7
 for t in 1 2 4 5; do
     expect 0 -t "$t" --profile quick --size 64K --reps 2 --json "$dir/t$t-a.jsonl"
     expect 0 -t 1 -t "$t" --profile quick --size 64K --reps 2 --json "$dir/t$t-b.jsonl"
@@ -268,7 +295,7 @@ expect 1 --size 2048M
 expect 1 --reps 0
 expect 1 --reps
 expect 1 -n 100
-expect 1 -t 7
+expect 1 -t 8
 expect 1 --cpu 1024
 expect 1 --cpu
 expect 1 --cpu x
