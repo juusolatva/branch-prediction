@@ -377,8 +377,9 @@ times, each with one top-level `.skip P` at the start of `.text` (through
 line offsets (over every kernel and leaf in the code manifest) plus pad 64 as a control (pad 0's offsets at other
 absolute addresses), and requires at least two distinct line offsets
 before adding the control and every build's kernel instructions,
-normalized for addresses, PC-relative displacements and JCC padding, to equal
-pad 0's. It then runs the builds pinned in a Williams design (every build in
+normalized for addresses, PC-relative displacements, a non-PIE build's
+absolute data addresses and JCC padding (prefixes, `nop`s and the spacing
+objdump adds), to equal pad 0's. It then runs the builds pinned in a Williams design (every build in
 every position and directly after every other build equally often: n rounds
 for n builds, 2n when n is odd), checks every run like `collect-evidence.sh`,
 and writes `analysis.md`: each ratio, effective cost and row's cycles per
@@ -390,7 +391,9 @@ effect; one where pad 0 and pad 64 separate points to other address bits or
 drift. With GCC on x86-64 and AArch64 a pad moves the code in 32-byte steps
 (the rest is absorbed by alignment), so it tests two line offsets per kernel;
 other toolchains may allow more. `ROUNDS`, `TRIALS`, `TESTS`, `PADS`,
-`MAX_PLACEMENTS`, `CONTROL` and `CPU` override the defaults. A Tests 1–4 run
+`MAX_PLACEMENTS`, `CONTROL` and `BENCH_CPU` override the defaults (both
+scripts take `BENCH_CPU`, not `CPU`, because openSUSE's `/etc/profile`
+exports `CPU` as the machine name). A Tests 1–4 run
 with `-n 6` takes about 1.5 minutes on the Ryzen 5 9600X and 6.5 on the
 Raspberry Pi 4. With GCC's two offsets plus the control, the defaults make
 18 runs (three builds, six rounds), about 30 minutes and two hours
