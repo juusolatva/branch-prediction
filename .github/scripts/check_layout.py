@@ -91,14 +91,14 @@ def validate(path, meta, objdump):
     n, spacing, placement = meta["nodes"], meta["spacing"], meta["placement"]
     kind = meta["kind"]
     require(
-        meta["schema"] == 1 and arch in ("x86_64", "aarch64"),
+        meta["schema"] == 2 and arch in ("x86_64", "aarch64"),
         "unsupported layout descriptor",
     )
     require(
         1 <= n <= 32768
         and 8 <= spacing <= 64
         and 0 <= placement < 64
-        and kind in (0, 1, 2),
+        and kind in (0, 1, 2, 3),
         "invalid layout configuration",
     )
     arm = arch == "aarch64"
@@ -120,7 +120,7 @@ def validate(path, meta, objdump):
         len(order) == n and sorted(order) == list(range(n)) and order[0] == 0,
         "order is not a permutation starting at zero",
     )
-    require(kind != 2 or order == list(range(n)), "not-taken order is not sequential")
+    require(kind < 2 or order == list(range(n)), "not-taken/fill order is not sequential")
     require(
         meta["alignment_policy"] == "explicit-bytes-no-assembler-padding",
         "alignment policy",
@@ -160,6 +160,7 @@ def validate(path, meta, objdump):
     else:
         require(meta["mapped_bytes"] == 0, "skipped layout has a mapping")
     length = 4 if arm else (5 if kind == 0 else 6)
+    fill = kind == 3
     nop = bytes.fromhex("1f2003d5") if arm else b"\x90"
     header_end = 24 if arm else 27
     require(
@@ -249,13 +250,27 @@ def validate(path, meta, objdump):
             exit_offset,
         }
     sites = {nodes + i * spacing for i in range(n)}
+    # An AArch64 fill site is a NOP, which the decoder listing omits like
+    # padding; its bytes are checked directly.
+    decoded_sites = set() if fill and arm else sites
+    if fill:
+        for at in sites:
+            if arm:
+                require(data[at : at + 4] == nop, "fill site is not a nop")
+            else:
+                require(
+                    ins[at] == ("nopw", "0x0(%rax,%rax,1)", 6), "fill site is not a nop"
+                )
+        edges = {at: at + spacing for at in sites}
+        edges[nodes + (n - 1) * spacing] = tail
     require(
-        set(ins) == static | sites,
+        set(ins) == static | decoded_sites,
         "unexpected or missing instruction outside declared sites",
     )
     names = ("b", "b.eq", "b.ne") if arm else ("jmp", "je", "jne")
-    edges = {}
-    for at in sites:
+    if not fill:
+        edges = {}
+    for at in sites if not fill else ():
         require(
             ins[at][0] == names[kind] and ins[at][2] == length,
             "tested branch type/length",
@@ -282,19 +297,23 @@ def validate(path, meta, objdump):
     require(visited == order, "decoded route differs from declared order")
     traversals = meta["traversals"]
     require(traversals == 7, "fixture traversal count")
-    tested = len(visited) * traversals
+    tested_sites = len(visited) * traversals
+    tested = 0 if fill else tested_sites
     # Two entry transfers, a conditional per traversal, a back edge on every
     # nonfinal traversal, and one return. All were independently decoded above.
     generated = tested + 2 + traversals + (traversals - 1) + 1
     require(
-        meta["tested_branches"] == tested and meta["generated_branches"] == generated,
+        meta["tested_sites"] == tested_sites
+        and meta["tested_branches"] == tested
+        and meta["generated_branches"] == generated,
         "dynamic branch count mismatch",
     )
     return {
+        "tested_sites": tested_sites,
         "tested_branches": tested,
         "generated_branches": generated,
-        "executed_padding_per_traversal": n * (spacing - length) if kind == 2 else 0,
-        "skipped_padding_per_traversal": n * (spacing - length) if kind != 2 else 0,
+        "executed_padding_per_traversal": n * (spacing - length) if kind >= 2 else 0,
+        "skipped_padding_per_traversal": n * (spacing - length) if kind < 2 else 0,
         "code_bytes": extent,
         "static_tested_sites": n,
     }
@@ -379,7 +398,34 @@ def negative_fixtures(directory, objdump):
         lambda b: b.__setitem__(closure_byte, b[closure_byte] ^ 4),
     )
     temporary.unlink()
-    return 12
+    return 12 + fill_fixture(directory, objdump)
+
+
+def fill_fixture(directory, objdump):
+    """A fill layout whose first site became a not-taken branch."""
+    descriptor = next(
+        p
+        for p in sorted(directory.glob("layout-*.json"))
+        if json.loads(p.read_text())["kind"] == 3
+    )
+    meta = json.loads(descriptor.read_text())
+    data = bytearray(descriptor.with_suffix(".bin").read_bytes())
+    at, spacing = meta["nodes_offset"], meta["spacing"]
+    if meta["arch"] == "aarch64":
+        data[at : at + 4] = (0x54000001 | ((spacing // 4) << 5)).to_bytes(4, "little")
+    else:
+        data[at : at + 6] = b"\x0f\x85" + (spacing - 6).to_bytes(4, "little")
+    temporary = directory / "negative.bin"
+    temporary.write_bytes(data)
+    try:
+        validate(temporary, meta, objdump)
+    except InvalidLayout as error:
+        require("fill site" in str(error), f"fill branch: wrong rejection: {error}")
+    else:
+        raise InvalidLayout("fill branch: bad fixture accepted")
+    finally:
+        temporary.unlink()
+    return 1
 
 
 def run(args, directory):
@@ -389,7 +435,7 @@ def run(args, directory):
     before = binary.read_bytes()
     subprocess.run([str(binary), str(directory), args.arch], check=True, timeout=60)
     descriptors = sorted(directory.glob("layout-*.json"))
-    require(len(descriptors) == 68, "expected exactly 68 layout fixtures")
+    require(len(descriptors) == 85, "expected exactly 85 layout fixtures")
     evidence = []
     executed = 0
     for path in descriptors:

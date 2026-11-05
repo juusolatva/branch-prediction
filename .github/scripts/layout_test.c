@@ -12,7 +12,6 @@ static int layout_test_munmap(void *, size_t);
 #  define LAYOUT_MPROTECT layout_test_mprotect
 #  define LAYOUT_MUNMAP layout_test_munmap
 #endif
-#define BRANCH_BENCH_LAYOUT_DEV
 #define main benchmark_main
 #undef _DEFAULT_SOURCE
 #include "../../branch_bench.c"
@@ -87,7 +86,23 @@ static void invalid_inputs(int arch)
     order[0] = 0;
     s.kind = LAYOUT_NOT_TAKEN;
     assert(layout_emit(&s, order, data, g.bytes, &g) == LAYOUT_ORDER);
+    s.kind = LAYOUT_FILL;
+    assert(layout_emit(&s, order, data, g.bytes, &g) == LAYOUT_ORDER);
+    /* A fill site with changed bytes, or turned into a branch, is rejected. */
+    const size_t sequential[] = {0, 1, 2, 3};
+    assert(layout_emit(&s, sequential, data, g.bytes, &g) == LAYOUT_OK);
+    assert(layout_validate(&s, data, g.bytes) == LAYOUT_OK);
+    data[g.nodes_offset + 1] ^= 1;
+    assert(layout_validate(&s, data, g.bytes) == LAYOUT_BYTES);
+    assert(layout_emit(&s, sequential, data, g.bytes, &g) == LAYOUT_OK);
+    assert(layout_branch(data, arch, g.nodes_offset, g.nodes_offset + s.spacing, LAYOUT_NOT_TAKEN) == LAYOUT_OK);
+    assert(layout_validate(&s, data, g.bytes) == LAYOUT_BYTES);
+    u64 fill_sites, fill_branches;
+    assert(layout_work(&s, 7, &fill_sites, &fill_branches) == LAYOUT_OK && fill_sites == 28 && fill_branches == 16);
+    s.kind = LAYOUT_FILL + 1;
+    assert(layout_geometry(&s, &g) == LAYOUT_CONFIG);
     s.kind = LAYOUT_JUMP;
+    assert(layout_geometry(&s, &g) == LAYOUT_OK);
     /* Re-decode mutations: wrong target, cycle, changed instruction/padding. */
     assert(layout_emit(&s, order, data, g.bytes, &g) == LAYOUT_OK);
     assert(layout_branch(data, arch, g.nodes_offset, g.nodes_offset + 1, LAYOUT_JUMP) ==
@@ -177,7 +192,7 @@ static void write_dump(const char *directory, unsigned id, const LayoutSpec *s,
     assert(fd >= 0);
     f = fdopen(fd, "w");
     assert(f);
-    fprintf(f, "{\"schema\":1,\"arch\":\"%s\",\"kind\":%d,\"nodes\":%zu,\"spacing\":%zu,"
+    fprintf(f, "{\"schema\":2,\"arch\":\"%s\",\"kind\":%d,\"nodes\":%zu,\"spacing\":%zu,"
                "\"placement\":%zu,\"code_bytes\":%zu,\"nodes_offset\":%zu,\"setup\":%zu,"
                "\"tail\":%zu,\"exit\":%zu,\"alignment_policy\":\"explicit-bytes-no-assembler-padding\","
                "\"entry_guard\":\"%s\",\"protection\":\"rw-to-rx\",\"execution_status\":\"%s\","
@@ -189,8 +204,9 @@ static void write_dump(const char *directory, unsigned id, const LayoutSpec *s,
     const long page_size = sysconf(_SC_PAGESIZE);
     u64 tested, branches;
     assert(layout_work(s, 7, &tested, &branches) == LAYOUT_OK);
-    fprintf(f, ",\"traversals\":7,\"tested_branches\":%" PRIu64 ",\"generated_branches\":%" PRIu64
-               ",\"mapped_bytes\":%zu,\"page_size\":%ld,\"abi\":\"%s\",\"abi_checked\":%s,\"result\":", tested, branches,
+    fprintf(f, ",\"traversals\":7,\"tested_sites\":%" PRIu64 ",\"tested_branches\":%" PRIu64
+               ",\"generated_branches\":%" PRIu64 ",\"mapped_bytes\":%zu,\"page_size\":%ld,\"abi\":\"%s\","
+               "\"abi_checked\":%s,\"result\":", tested, s->kind == LAYOUT_FILL ? 0 : tested, branches,
                mapping->extent, page_size, s->arch == LAYOUT_X86 ? "sysv-amd64" : "aapcs64",
                status == LAYOUT_OK ? "true" : "false");
     fputs(status == LAYOUT_OK ? "7" : "null", f);
@@ -237,7 +253,7 @@ int main(int argc, char **argv)
     unsigned id = 0;
     for (size_t spacing = 8; spacing <= 64; spacing *= 2)
         for (size_t placement = 0; placement < 64; placement += 16)
-            for (int kind = LAYOUT_JUMP; kind <= LAYOUT_NOT_TAKEN; kind++) {
+            for (int kind = LAYOUT_JUMP; kind <= LAYOUT_FILL; kind++) {
                 LayoutSpec s = {arch, kind, 16, spacing, placement};
                 exercise(argv[1], id++, s, 0);
                 if (kind == LAYOUT_JUMP) exercise(argv[1], id++, s, 1);
@@ -246,7 +262,8 @@ int main(int argc, char **argv)
         {arch, LAYOUT_JUMP, 1, 8, 0},
         {arch, LAYOUT_JUMP, LAYOUT_MAX_NODES, 64, 48},
         {arch, LAYOUT_TAKEN, LAYOUT_MAX_NODES, 64, 0},
-        {arch, LAYOUT_NOT_TAKEN, LAYOUT_MAX_NODES, 64, 16}
+        {arch, LAYOUT_NOT_TAKEN, LAYOUT_MAX_NODES, 64, 16},
+        {arch, LAYOUT_FILL, LAYOUT_MAX_NODES, 64, 32}
     };
     for (size_t i = 0; i < sizeof edge / sizeof edge[0]; i++) exercise(argv[1], id++, edge[i], i == 1);
 #if LAYOUT_EXEC

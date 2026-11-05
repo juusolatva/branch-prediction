@@ -167,6 +167,22 @@ _Avoid_: Reference result or guaranteed unpredictable pattern.
 The number of inner iterations in each completed loop of the loop-exit workload; changing it changes the work per completed loop.
 _Avoid_: Predictor limit as a synonym for an observed transition at a trip count.
 
+**Generated layout**:
+Machine code that the benchmark emits, validates and maps at run time for the branch-throughput workload: N sites of one kind at a fixed spacing and placement, a flag setup, and a counted closure that repeats the traversal.
+_Avoid_: Kernel compiled from source, or a layout whose bytes were not validated before execution.
+
+**Site kind**:
+What every site of one generated layout contains: an unconditional jump, a conditional taken branch, a conditional not-taken branch, or a fill site (a no-operation instruction of the not-taken site's length, with no branch).
+_Avoid_: Branch type for the fill kind, which has no branch.
+
+**Traversal**:
+One pass through all sites of a generated layout from the first site to the closure; work per trial is sites times traversals.
+_Avoid_: Pass (a data workload's walk over its input) or loop iteration.
+
+**Site spacing and placement**:
+The distance in bytes between consecutive sites of a generated layout, and the offset of the first site from a 64-byte line start within its page-aligned mapping.
+_Avoid_: Alignment as a synonym for placement, or an address that includes the run-time mapping base.
+
 ### Comparisons and interpretation
 
 **Paired time ratio**:
@@ -184,6 +200,10 @@ _Avoid_: Zero cost, negligible misprediction penalty, or inconclusive comparison
 **Miss percentage**:
 Measured hardware misses as a percentage of measured hardware branches, meaningful only when both counters describe the same known event population.
 _Avoid_: Bias or percentage of data branches mispredicted as a synonym for the aggregate miss percentage.
+
+**Cycles per site**:
+Measured cycles divided by the site executions of a branch-throughput trial; it includes the flag setup, closure and executed padding of the construction, and its inverse is sites per cycle.
+_Avoid_: Branch latency, port count, or pure branch-unit throughput.
 
 **Misses per data branch**:
 Aggregate measured hardware misses divided by the known data-branch executions in a pattern-matrix trial; the numerator also includes loop and other branches in the measurement window.

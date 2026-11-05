@@ -21,14 +21,15 @@ Measurement and workload terms are defined in [GLOSSARY.md](GLOSSARY.md).
 4. **Branch vs Branchless** computes Test 1's sum with Test 1's conditional-jump kernel and with an arithmetic mask, on a sorted and a shuffled copy of one random array, and compares branchless with branch for each order directly.
 5. **Pattern Learnability Matrix** (opt-in) runs N = 1, 4, 16, 64, 256 or 512 conditional branches per block, each repeating its own random L-bit word, after a fixed number of training periods, and shows misses and cycles per data branch as N × L tables. Constant, alternating, de Bruijn and balanced-random patterns are controls.
 6. **Loop Exits** (opt-in) runs one counted inner loop for profile-selected trip counts C (up to 512 in `research`), always on the same branch, and shows cycles per inner iteration and misses per completed loop.
+7. **Branch Throughput** (opt-in) runs generated machine code: N sites of one kind (unconditional jump, conditional taken, conditional not taken, or a nop-fill control without branches) at spacing S and placement P, and shows cycles per site and sites per cycle. It runs on x86-64 and AArch64 Linux; elsewhere it skips.
 
-A run without `-t` runs Tests 1–4. It takes longer than before revision 3 (Test 2 measures 17 rows instead of 2): about 30 s instead of 10 s at the defaults on an i5-8350U laptop. Tests 5 and 6 run only when selected with `-t` or `--hard` (all six tests); their grids come from `--profile` (see [Profiles](#profiles)). Results are comparable only within one benchmark revision; RESULTS.md holds revision 1 (see [Seeds and revisions](#seeds-and-revisions)).
+A run without `-t` runs Tests 1–4. It takes longer than before revision 3 (Test 2 measures 17 rows instead of 2): about 30 s instead of 10 s at the defaults on an i5-8350U laptop. Tests 5–7 run only when selected with `-t` or `--hard` (all seven tests); their grids come from `--profile` (see [Profiles](#profiles)). Results are comparable only within one benchmark revision; RESULTS.md holds revision 1 (see [Seeds and revisions](#seeds-and-revisions)).
 
 ## Notes
 
 Use `./run.sh`, a [prebuilt binary](#prebuilt-binaries), or build with `gcc -std=c99 -O2 -fno-tree-vectorize -fno-if-conversion -o branch_bench branch_bench.c`, adding `-Wa,-mbranches-within-32B-boundaries,-malign-branch=jcc+fused+jmp+call+ret+indirect` on x86-64 as `./run.sh` does. Keep these flags and the optimization level consistent when comparing runs within a benchmark revision. The x86-64 assembler flags keep jumps, calls and returns in the kernels off 32-byte boundaries, which Intel's JCC-erratum fix slows on Skylake-derived CPUs. `./run.sh` builds and then runs the benchmark with any options you give it (e.g. `./run.sh -n 5 -o report.md`); after that, `./branch_bench` runs it directly.
 
-GCC is the reference compiler. The optimization flags prevent SIMD rewriting and conditional-move conversion in the C kernels; on x86-64 and AArch64 the branch kernels of Tests 1, 2 and 4–6 are assembly and retain their branches independently of those flags. Clang builds with `clang -std=c99 -O2 -fno-vectorize -fno-slp-vectorize -o branch_bench branch_bench.c` and retains the assembly kernels' branches, but has no equivalent of *-fno-if-conversion*. Other architectures, or builds with `-DBRANCH_BENCH_C_KERNELS`, use C kernels whose branches depend on the compiler, and Test 5 then measures only its N = 1 cells. The banner and report say which backend ran (`Kernels:`). See [AGENTS.md](AGENTS.md).
+GCC is the reference compiler. The optimization flags prevent SIMD rewriting and conditional-move conversion in the C kernels; on x86-64 and AArch64 the branch kernels of Tests 1, 2 and 4–6 are assembly and retain their branches independently of those flags. Clang builds with `clang -std=c99 -O2 -fno-vectorize -fno-slp-vectorize -o branch_bench branch_bench.c` and retains the assembly kernels' branches, but has no equivalent of *-fno-if-conversion*. Other architectures, or builds with `-DBRANCH_BENCH_C_KERNELS`, use C kernels whose branches depend on the compiler, and Test 5 then measures only its N = 1 cells. The banner and report say which backend ran (`Kernels:`). Test 7's sites are generated at run time, so they do not depend on the compiler at all (see [Test 7's layouts](#test-7-layouts)). See [AGENTS.md](AGENTS.md).
 
 The benchmark builds on Linux with GCC; on Windows, use WSL2. Other POSIX systems build with GCC too but show times only. On macOS `gcc` is Clang, so install GCC (e.g. from Homebrew) and build with the command above using its versioned `gcc-<N>` (`./run.sh` calls plain `gcc`), without the `-Wa,...` flags: they need the GNU assembler (binutils 2.34 or later), which macOS does not use.
 
@@ -98,9 +99,9 @@ emptied until both have opened:
 | `type` | One record per | Main fields |
 |---|---|---|
 | `meta` (first line) | run | `schema` 2, `revision`, `profile`, `results_ok` (false when a kernel result differed from its reference), CPU, microcode, arch, kernel, compiler, `kernel_backend` (`asm-x86_64`, `asm-aarch64` or `c`, for the data-branch kernels; each `kernel` record has its own `backend`), build flags, commit, `alignment_policy`, `seed` and `test_seeds`, size/reps/trials, `training_runs` (the untimed runs before each trial of Tests 1–4 and 6; Test 5 trains by exposure instead), `schedule` (`AB/BA`), `affinity`, `hypervisor`, `smt_siblings`, `governor`, `max_ghz`, `effective_user_cycle_ghz`, and per counter its event type, config and `semantics` (`retired`, `speculative`, `cycles`, `unknown`) |
-| `test` | selected test | `test` number, `id` (`threshold-sum`, `bias-ordering`, `indirect-dispatch`, `branch-vs-branchless`, `pattern-matrix`, `loop-exits`), `revision` and `title`; the id says which test a number means, since Test 6 meant Correlation Distance up to revision 3 |
-| `kernel` | kernel | `id`, `revision`, `backend` (`asm-…` or `c`), `entry` (always `null`), unit, declared `data_branches`, `indirect_calls`, `inner_loop_branches`, `taken_when` (`"false"`: the asm data branch jumps, skipping the update, when its condition is false; `null` for C kernels), tests |
-| `variant` | report row or skipped Test 5 cell | `test`, `variant` (row index), `label`, `kernel`, `work` and `unit` per trial; its input, recorded before measuring: `pass_items` (items per pass), `cond_true` (items per pass whose source condition holds) and `input_hash` (FNV-1a of the input buffer), each `null` where the test does not record it; `params`, the test's own parameters (Test 5: `N`, `L`, `blocks`, `passes`, `exposure`, `family`, `group`, `data_bytes`, `skipped`, `reason`, and, for measured cells, `ones`, `distinct`, `short_period`; Test 6: `C`, `loops`, `iters`, `body`), else `null` |
+| `test` | selected test | `test` number, `id` (`threshold-sum`, `bias-ordering`, `indirect-dispatch`, `branch-vs-branchless`, `pattern-matrix`, `loop-exits`, `branch-throughput`), `revision` and `title`; the id says which test a number means, since Test 6 meant Correlation Distance up to revision 3 |
+| `kernel` | kernel | `id`, `revision`, `backend` (`asm-…` or `c`; Test 7's `layout_chain`: `generated-x86_64`, `generated-aarch64` or `none`), `entry` (always `null`), unit, declared `data_branches`, `indirect_calls`, `inner_loop_branches`, `taken_when` (`"false"`: the asm data branch jumps, skipping the update, when its condition is false; `null` for C kernels), tests |
+| `variant` | report row or skipped Test 5 cell or Test 7 layout | `test`, `variant` (row index), `label`, `kernel`, `work` and `unit` per trial; its input, recorded before measuring: `pass_items` (items per pass), `cond_true` (items per pass whose source condition holds) and `input_hash` (FNV-1a of the input buffer), each `null` where the test does not record it; `params`, the test's own parameters (Test 5: `N`, `L`, `blocks`, `passes`, `exposure`, `family`, `group`, `data_bytes`, `skipped`, `reason`, and, for measured cells, `ones`, `distinct`, `short_period`; Test 6: `C`, `loops`, `iters`, `body`; Test 7: `kind`, `N`, `spacing`, `placement`, `traversals`, `skipped`, `reason` and, where emitted, `code_bytes`, `site_bytes`, `executed_padding` (bytes per traversal), `generated_branches` (per call), `cross32_sites`, `cross32_other`, `cross64_sites`, `code_hash`, `entry`), else `null` |
 | `trial` | measured trial | `test`, `variant`, `pair`, run-wide `seq`, `trial`, `train_runs` (`null` in Test 5, which trains by exposure), `exposure_before` (Test 5: the kernel's executions per site before this trial's timed call, training included; else `null`), `time_ms`, `result` (the kernel's checksum), `perf_status`, `enabled_ns`/`running_ns`, `counts` (scaled) and `raw_counts` |
 | `pair` | compared pair | `a`/`b` variants, `pairs`, `valid`, summed times, `slowdown`, signed `delta` per counter, `effective_cost` and `cost_status` (`resolved`, `inconclusive`, `unavailable`), and `cost_shown` (the cost line was printed) |
 
@@ -109,8 +110,8 @@ that is not open, a trial whose read failed, a ratio without data) is
 `null`, never 0. `.github/scripts/check_export.py run.jsonl --report
 report.md` rebuilds every pair summary from the trials and checks the
 report's medians, ranges, counter columns, ratios, cost lines, Test 5's
-matrices and exposure records and Test 6's loop-exit curve against
-them. Seeds and counts are 64-bit integers, which exceed the 2⁵³ that
+matrices and exposure records, Test 6's loop-exit curve and Test 7's
+throughput table against them, and re-emits every Test 7 layout. Seeds and counts are 64-bit integers, which exceed the 2⁵³ that
 JavaScript numbers (and `jq`) hold exactly; read them with a parser that
 keeps integers, such as Python's `json`.
 
@@ -119,6 +120,16 @@ Test 5's `family` is numeric: 0 = random word, 1 = constant 0,
 is 0 for measured cells, 1 for exceeding the point budget, or 2 for
 an unavailable kernel backend. Skipped cells have no trials or input,
 `kernel: null` and `work: 0`; their variants follow the measured rows.
+
+Test 7's `kind` is numeric too: 0 = jump, 1 = taken, 2 = not-taken,
+3 = fill. `cross32_sites` counts site instructions that cross or end on
+a 32-byte boundary (the JCC-erratum condition), `cross64_sites` those that
+cross a 64-byte line, and `cross32_other` the guard, closure (the fused
+`dec` + `je` span on x86) and return branches that cross or end on a
+32-byte boundary. `generated_branches` is the layout's own branch total per
+call ((N + 2) × T + 2, or 2 × T + 2 for fill), without the call into it;
+measured branch counts exceed it by a small constant for the harness.
+Skipped layouts follow the measured rows, as in Test 5.
 
 ## Repeated measurements
 
@@ -157,11 +168,12 @@ time of one variant's trials over the other's.
 ./branch_bench --size 1M --reps 8   # smaller, quicker run (e.g. small boards)
 ./branch_bench -t 5                 # opt-in Test 5 (pattern learnability matrix)
 ./branch_bench -t 6                 # opt-in Test 6 (loop exits)
-./branch_bench --hard               # all six tests
+./branch_bench -t 7                 # opt-in Test 7 (branch throughput)
+./branch_bench --hard               # all seven tests
 ./branch_bench -t 5 --profile quick # a small Test 5 grid
 ```
 
-Selected tests run in numeric order. `--hard` runs all six even when
+Selected tests run in numeric order. `--hard` runs all seven even when
 combined with `-t`.
 
 Test 2 needs a `--size` that is a multiple of 16 (whole periods of
@@ -172,10 +184,10 @@ selected tests still run.
 `--size` sets the elements per array of Tests 1, 2 and 4 (and the calls
 per trial for Test 3); case-insensitive `K`/`M` suffixes mean powers of
 1024. `--reps` sets the passes per trial for Tests 1, 2 and 4; Test 3
-always makes `--size` calls. Neither option changes Tests 5
-and 6, whose sizes come from `--profile`. The defaults (`--size 4M --reps 64`)
+always makes `--size` calls. Neither option changes Tests 5–7, whose
+sizes come from `--profile`. The defaults (`--size 4M --reps 64`)
 match the sizes in [RESULTS.md](RESULTS.md), but those historical
-revision 1 results are not directly comparable with revision 4.
+revision 1 results are not directly comparable with revision 5.
 `--cpu <N>` pins the whole run to CPU N before the counters open, which
 keeps the scheduler from moving it between cores (e.g. P- and E-cores).
 If the CPU cannot be used, a warning says so, the banner and report say
@@ -186,7 +198,7 @@ Run `./branch_bench --help` for all options.
 ## Profiles
 
 `--profile quick|standard|research` (default `standard`) picks what
-Tests 5 and 6 measure; Tests 1–4 ignore it. Every expanded value is in
+Tests 5–7 measure; Tests 1–4 ignore it. Every expanded value is in
 the export (`params`), and the banner and report name the profile.
 
 | Profile | Test 5 cells (N × L, blocks per pass) | Test 5 training | Test 6 counts C |
@@ -216,6 +228,17 @@ assembly kernels skip every N > 1 cell.
 Test 6 uses `loops = budget / C` with integer division, so a row's actual
 inner iterations (`C × loops`) can be slightly below the table's budget.
 
+Test 7 measures every kind (jump, taken, not-taken, fill) at every
+combination of the profile's site counts N, spacings S and placements P,
+with T = budget / N traversals, so every row executes the same number of
+sites:
+
+| Profile | N | S (bytes) | P (bytes) | Site executions per row | Rows |
+|---|---|---|---|---|---:|
+| `quick` | 64 | 8, 64 | 0 | 2¹⁸ | 8 |
+| `standard` | 64, 1024 | 8, 16, 32, 64 | 0, 28 | 2²⁴ | 64 |
+| `research` | 16, 64, 256, 1024, 4096 | 8, 16, 32, 64 | 0, 4, 28, 60 | 2²⁴ | 320 |
+
 ### Profile choices
 
 The standard profile was frozen from research-profile pilots (`-n 6`,
@@ -242,6 +265,14 @@ Raspberry Pi 4 (Cortex-A72):
 These are observations on two machines that set the grid; they are not
 expected values for other CPUs.
 
+Test 7's grids come from its [measurement contract](docs/superpowers/plans/2026-11-05-stage4-test7-throughput.md),
+not from multi-machine pilots: P = 28 puts x86 sites across 32-byte
+boundaries (all of them at S = 32 and 64, half at S = 16, a quarter at
+S = 8) while P = 0 puts none there, and N = 1024 at S = 32 and 64 makes
+bodies of 32 and 64 KiB. One standard-profile pilot on the i5-8350U
+(`-n 6`, pinned) took 29 s and is kept in [examples](examples/README.md).
+Changing a grid still needs a revision bump.
+
 The [2026-11-01 replacement evidence analysis](docs/hardware-evidence-2026-11-01/README.md)
 checks 24 runs across native i5-8350U, i7-4770 and Raspberry Pi 4 systems,
 plus Ryzen 5 9600X under WSL2, using three seeds and six trials with both
@@ -256,7 +287,8 @@ recreate the missing historical pilot exports. Raw archives stay local.
 
 - Code placement is not replicated: each kernel has one layout, so an
   alignment effect cannot be told apart from a predictor effect (planned
-  for Stage 4's layout tools).
+  for Stage 4's layout tools). Test 7 varies placement within a page
+  deliberately, but each layout still has one mapping per run.
 - Cache residency is not measured. Test 5's footprint per cell is fixed
   and reported, but larger N also means more code.
 - In Test 5 the block and pass loop branches are counted with the data
@@ -307,13 +339,24 @@ the test number and the input stream. Selecting or reordering tests
 therefore never changes another test's input, and the same command gives
 the same data on every run. `--seed <N>` (decimal, or hex after `0x`; `010` is ten) changes the
 base seed; the banner and report show it when it is given. Test 6 has no
-random input and is unaffected by `--seed`.
+random input and is unaffected by `--seed`, and so is Test 7.
 
 The banner and report also show the **benchmark revision**. It goes up
 whenever a change alters what is measured (inputs, warm-up, pairing,
 summaries), even when the test numbers stay the same. Results from
 different revisions are not comparable; the entries in RESULTS.md so far
-are revision 1, and this version is revision 4.
+are revision 1, and this version is revision 5.
+
+### Revision 5 migration
+
+Revision 5 adds Test 7 (`branch-throughput`) and changes nothing that
+Tests 1–6 measure: their kernels, inputs, grids, training and pairing
+are those of revision 4. The layout emitter now links into every build,
+which moves the kernels to other addresses, so revision 4 and 5 numbers
+are still not comparable under the revision rule. `--hard` now runs
+seven tests. The export stays schema 2, with `profile_revision` 2;
+`check_export.py` reads revision 4 exports (without Test 7) and
+revision 5 exports.
 
 ### Revision 4 migration
 
@@ -353,18 +396,32 @@ The output directory must be new or empty. It retains raw bytes, descriptors
 (including actual mapped entry addresses when execution succeeds), a final
 ELF manifest and `validated.json` binding the layouts to that harness binary.
 Keep the harness binary with these artifacts. Without `--output`, temporary
-artifacts are removed after the checks. The 68 layouts include large
-32,768-site bodies; twelve negative fixtures test the independent checker.
+artifacts are removed after the checks. The 85 layouts include large
+32,768-site bodies and the fill kind; thirteen negative fixtures test the
+independent checker.
 The native assembly wrapper checks returned counts and integer callee-saved
 registers/stack restoration. Unsupported execution backends and failed
 executable mappings have explicit skip statuses.
 Native CI uses `--require-execution` to reject unexpected skips.
 
-This harness has no timing or PMU measurements. Tests 7–8 are not CLI options
-yet, and the ordinary benchmark remains revision 4 with its existing test
-selection, export and build dependencies. Runtime support currently targets
-little-endian Linux ELF64 ABIs. The emitter is compiled only when the harness
-includes `branch_bench.c` with `BRANCH_BENCH_LAYOUT_DEV` defined.
+This harness has no timing or PMU measurements; Test 7 measures the same
+emitter's layouts (below). Runtime support targets little-endian Linux
+ELF64 ABIs. The emitter is part of every build of `branch_bench.c`.
+
+### Test 7's layouts
+
+Test 7 emits each layout into a buffer, validates its bytes and graph with
+the restricted validator, copies it into a fresh anonymous mapping,
+validates it again there, and only then makes the mapping read-execute
+(never writable and executable at once). All of a profile's layouts are
+mapped before the first measurement, so each has its own address. The
+export records each layout's `code_hash` (FNV-1a of its bytes), size,
+runtime `entry` address and boundary counts; `check_export.py` builds
+every layout again from the construction contract, independently of the
+C emitter, and requires the same bytes. Rows skip, in pairs, with
+`reason` 1 when the build cannot execute generated code (the
+`layout_chain` kernel record then has backend `none`), 2 when `mmap`
+fails and 3 when `mprotect` fails.
 
 ## Adding results
 
@@ -379,12 +436,12 @@ runs from an earlier version (single trial, no cycle counter, older
 Test 3 labels). Suffixes such as `(WSL2)` in headings, and clocks where
 Linux reports none, were added by hand.
 
-Keep revision 4 runs in a clearly labelled subsection, separate from the
+Keep revision 5 runs in a clearly labelled subsection, separate from the
 historical revision 1 data. When adding the first newer entry, update the
 RESULTS.md opening notice so “all entries” no longer describes revision 1.
-For all six tests use
+For all seven tests use
 `./run.sh --hard -n 6 -o hard.md` and give that run its own subsection;
-its final effective user-cycle rate covers all six tests.
+its final effective user-cycle rate covers all seven tests.
 
 ## Interpreting the results
 
@@ -409,7 +466,7 @@ workload around the branch, so it is not the pipeline's recovery latency.
 The selected comparisons are shuffled vs sorted in Test 1, 1/2 shuffled
 vs periodic in Test 2, 64-target shuffled vs cyclic in Test 3, branch
 shuffled vs sorted in Test 4, and balanced reference vs de Bruijn 32 in
-Test 5. Test 6 has no pairs or effective-cost line. Branchless vs branch
+Test 5. Tests 6 and 7 have no effective-cost line. Branchless vs branch
 in Test 4 compares different instructions, so its difference is not a
 pure misprediction penalty.
 Being measured in cycles, it is
@@ -529,3 +586,23 @@ Ryzen 5 9600X under WSL2).
   iterations, in C × loops), so compare the per-iteration and per-loop
   figures, not the times. The research profile's `body 2` rows repeat
   standard counts with a second loop body as a control.
+- **Test 7** asks how many generated sites of one kind the front end gets
+  through per cycle. Its pairs compare a control with the tested kind at
+  one geometry: **taken vs jump** (a conditional taken branch against an
+  unconditional one; on x86 they are 6 and 5 bytes) and **not-taken vs
+  fill** (the same bytes and instruction count, with or without a
+  branch). Taken kinds skip their padding, while not-taken and fill
+  execute it as nops, so at larger spacings those two mostly measure nop
+  throughput, and the fill control shows how much the branch itself adds.
+  Read the cycles columns rather than the times, which follow the clock.
+  On the i5-8350U pilot, taken branches ran at about one per cycle only
+  when 32-byte aligned at S ≥ 32 (P = 0) and at about two cycles at
+  P = 28, where every site crosses a 32-byte boundary, consistent with
+  the JCC-erratum microcode, which generated code does not pad around;
+  64 KiB bodies (N = 1024, S = 64) took about four cycles per jump.
+  Those are observations of this construction on one machine: a low miss
+  count does not exclude fetch or target-delivery limits, sites per cycle
+  is not a port count, and the export's `cross32_sites`/`cross64_sites`
+  and code bytes say where each layout sits. Each traversal also runs a
+  flag setup, a counter update and two closure branches; compare N = 64
+  with larger N (or N = 16 in `research`) to bound that overhead.

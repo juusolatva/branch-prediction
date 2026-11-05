@@ -7,10 +7,14 @@ scaled counts against its raw counts and scheduling times.  With --report,
 also checks that the Markdown report shows the same medians, ranges,
 counter columns, Miss %, misses per item, ratios, effective-cost lines
 (resolved and inconclusive), Tests 1 and 4's condition-count line and
-Test 5's matrices and Test 6's loop-exit curve.  Every selected test must
-have a test record with its id, every Test 6 row its loop parameters and
-every Test 5 row its cell parameters, one footprint per N in a group, and
-exposure records that match a replay of its training.
+Test 5's matrices, Test 6's loop-exit curve and Test 7's throughput table.
+Every selected test must have a test record with its id, every Test 6 row
+its loop parameters and every Test 5 row its cell parameters, one
+footprint per N in a group, and exposure records that match a replay of
+its training.  Every Test 7 layout is emitted again here, independently of
+the C emitter, and must match its recorded hash, size, boundary counts and
+branch totals.  Revision 4 exports (Tests 1-6) and revision 5 exports are
+accepted.
 
 Input records: every measured row of Tests 1-5 must have one.  Both rows of
 a pair must have equal work and, where recorded, equal item and
@@ -49,7 +53,12 @@ T5_FAMILIES = ("random-words", "constant-0", "alternating", "de-bruijn", "balanc
 ORDER_MIN_ITEMS = 1024
 PROFILES = ("quick", "standard", "research")
 TEST_IDS = {1: "threshold-sum", 2: "bias-ordering", 3: "indirect-dispatch",
-            4: "branch-vs-branchless", 5: "pattern-matrix", 6: "loop-exits"}
+            4: "branch-vs-branchless", 5: "pattern-matrix", 6: "loop-exits",
+            7: "branch-throughput"}
+REVISIONS = (4, 5)
+T7_KINDS = ("jump", "taken", "not-taken", "fill")
+T7_PAIRS = ((0, 1), (3, 2))    # (control, tested) kinds of one geometry
+T7_CURVE = "**Throughput by layout:**"
 COST_LABEL = "**Effective extra cycles per additional miss:**"
 
 
@@ -124,12 +133,66 @@ def expected_t6(profile):
     return [(c, 1) for c in counts] + ([(c, 2) for c in standard] if profile == "research" else [])
 
 
+def expected_t7(profile):
+    """Test 7's grid in measurement order: (N, P, S, kind)."""
+    ns, ss, ps = {
+        "quick": ((64,), (8, 64), (0,)),
+        "standard": ((64, 1024), (8, 16, 32, 64), (0, 28)),
+        "research": ((16, 64, 256, 1024, 4096), (8, 16, 32, 64), (0, 4, 28, 60)),
+    }[profile]
+    return [(n, p, s, k) for n in ns for p in ps for s in ss for k in range(len(T7_KINDS))]
+
+
+def t7_budget(profile):
+    return 1 << (18 if profile == "quick" else 24)
+
+
+def t7_native(records):
+    """Whether the build can execute generated layouts: its layout_chain
+    kernel declares a generated backend for this machine's architecture."""
+    kernels = {k["id"]: k for k in by_type(records, "kernel")}
+    backend = kernels.get("layout_chain", {}).get("backend")
+    check(backend in ("none", "generated-" + str(records[0].get("arch"))),
+          f"layout_chain backend {backend!r} does not fit arch {records[0].get('arch')!r}")
+    return backend != "none"
+
+
+def t7_variant_ids(records, variants):
+    """{(N, P, S, kind): variant} after checking that measured rows come
+    first in grid order and skipped rows after them, pairs whole."""
+    meta = records[0]
+    native = t7_native(records)
+    grid = expected_t7(meta["profile"])
+    rows = {k: v for (t, k), v in variants.items() if t == 7}
+    by_cell = {}
+    for k, v in rows.items():
+        prm = v.get("params") or {}
+        cell = (prm.get("N"), prm.get("placement"), prm.get("spacing"), prm.get("kind"))
+        check(cell in grid and cell not in by_cell, f"Test 7 variant {k}: cell {cell} is not one grid cell")
+        by_cell[cell] = k
+    check(set(by_cell) == set(grid), "Test 7: rows differ from the grid")
+    skipped = [c for c in grid if (rows[by_cell[c]].get("params") or {}).get("skipped")]
+    order = [c for c in grid if c not in skipped] + skipped
+    check([by_cell[c] for c in order] == list(range(len(grid))),
+          "Test 7: variants are not numbered measured-first in grid order")
+    for c in grid:
+        prm = rows[by_cell[c]]["params"]
+        partner = [b for a, b in T7_PAIRS if a == c[3]] + [a for a, b in T7_PAIRS if b == c[3]]
+        other = rows[by_cell[c[:3] + (partner[0],)]]["params"]
+        check(prm["skipped"] == other["skipped"], f"Test 7 {c}: pair is partly skipped")
+        check(prm["reason"] in ((1, 2, 3) if prm["skipped"] else (0,)),
+              f"Test 7 {c}: skip reason {prm['reason']}")
+        check((prm["reason"] == 1) == (not native),
+              f"Test 7 {c}: backend skip state differs from the build's layout backend")
+    return by_cell
+
+
 def check_structure(records):
     meta = records[0]
     check(meta.get("type") == "meta", "first record is not meta")
     unique_records(records, "meta", lambda r: 0)
     check(meta.get("schema") == 2, f"schema {meta.get('schema')}, want 2")
-    check(meta.get("revision") == 4, f"revision {meta.get('revision')}, want 4")
+    check(meta.get("revision") in REVISIONS, f"revision {meta.get('revision')}, want one of {REVISIONS}")
     check(meta.get("profile") in PROFILES, f"profile {meta.get('profile')!r}, want one of {PROFILES}")
     check(meta.get("results_ok") is True,
           "meta results_ok is not true: a kernel result differed from its reference")
@@ -137,6 +200,7 @@ def check_structure(records):
     selected = meta.get("tests", [])
     check(selected and len(selected) == len(set(selected)) and set(selected) <= set(TEST_IDS),
           "invalid selected tests")
+    check(meta["revision"] >= 5 or 7 not in selected, "Test 7 needs revision 5")
     kernels = unique_records(records, "kernel", lambda r: r["id"])
     variants = unique_records(records, "variant", lambda r: (r["test"], r["variant"]))
     tests = unique_records(records, "test", lambda r: r["test"])
@@ -153,7 +217,7 @@ def check_structure(records):
     skipped = set()
     for n in selected:
         count = {1: 2, 2: 17, 3: 14, 4: 4, 5: len(expected_t5(meta['profile'])),
-                 6: len(expected_t6(meta['profile']))}[n]
+                 6: len(expected_t6(meta['profile'])), 7: len(expected_t7(meta['profile']))}[n]
         size_skip = (n == 2 and meta["size"] % 16 != 0) or (n == 3 and meta["size"] % 64 != 0)
         want = set() if size_skip else set(range(count))
         got = {v for t, v in variants if t == n}
@@ -161,10 +225,21 @@ def check_structure(records):
         if size_skip:
             continue
         grid5 = expected_t5(meta['profile'], meta['kernel_backend'])
+        t7_pairs = []
+        if n == 7:
+            ids = t7_variant_ids(records, variants)
+            for cell, v in ids.items():
+                if variants[(7, v)]['params']['skipped']:
+                    skipped.add((7, v))
+            # Each pair is measured or skipped on its own (t7_variant_ids()
+            # checks that both members agree), so test its own control row.
+            t7_pairs = [(ids[c[:3] + (a,)], ids[c[:3] + (b,)]) for c in ids if c[3] == 0
+                        for a, b in T7_PAIRS if (7, ids[c[:3] + (a,)]) not in skipped]
         members = {1: [(0, 1)], 2: [(3*b+a, 3*b+2) for b in range(5) for a in (0, 1)],
                    3: [(2*i, 2*i+1) for i in range(7)], 4: [(0, 2), (0, 1), (2, 3)],
                    5: [(next(i for i, r in enumerate(grid5) if r[4] == 3 and r[1] == 32),
-                        next(i for i, r in enumerate(grid5) if r[4] == 4))], 6: []}[n]
+                        next(i for i, r in enumerate(grid5) if r[4] == 4))], 6: [],
+                   7: t7_pairs}[n]
         wanted_pairs.update((n, a, b) for a, b in members)
         if n == 5:
             minimum = 1 << (16 if meta['profile'] == 'quick' else 22)
@@ -568,6 +643,188 @@ def check_t5_params(variants):
         ok(f"Test 5: {len(rows)} rows have consistent cell parameters and footprints")
 
 
+def t7_le32(value):
+    return (value & 0xFFFFFFFF).to_bytes(4, "little")
+
+
+def t7_emit(arch, kind, n, spacing, placement):
+    """A Test 7 layout's bytes, built from the construction contract
+    (sequential sites), not from the C emitter."""
+    nodes = 64 + placement
+    tail = nodes + n * spacing
+    if arch == "x86_64":
+        setup, size = nodes - 2, tail + 18
+        exit_at = size - 1
+        code = bytearray(b"\x90" * size)
+        code[0:15] = bytes.fromhex("f30f1efa31c04885ff0f8505000000")
+        code[15:20] = b"\xe9" + t7_le32(exit_at - 20)
+        code[20:22] = bytes.fromhex("31d2")
+        code[22:27] = b"\xe9" + t7_le32(setup - 27)
+        code[setup:setup + 2] = bytes.fromhex("85d2")
+        code[tail:tail + 12] = bytes.fromhex("48ffc048ffcf0f8405000000")
+        code[tail + 12:tail + 17] = b"\xe9" + t7_le32(setup - (tail + 17))
+        code[exit_at] = 0xC3
+        for i in range(n):
+            at = nodes + i * spacing
+            target = tail if i + 1 == n else at + spacing
+            if kind == 3:
+                code[at:at + 6] = bytes.fromhex("66 0f 1f 44 00 00")
+            elif kind == 0:
+                code[at:at + 5] = b"\xe9" + t7_le32(target - at - 5)
+            else:
+                code[at:at + 6] = bytes((0x0F, 0x84 if kind == 1 else 0x85)) + t7_le32(target - at - 6)
+        return bytes(code)
+    setup, size = nodes - 4, tail + 20
+    exit_at = size - 4
+    words = [0xD503201F] * (size // 4)
+
+    def put(at, word):
+        words[at // 4] = word
+
+    def b(at, target):
+        put(at, 0x14000000 | (((target - at) // 4) & 0x3FFFFFF))
+
+    for i, word in enumerate((0xD503245F, 0xAA0003E1, 0xD2800000, 0xB5000041)):
+        put(4 * i, word)
+    b(16, exit_at)
+    b(20, setup)
+    put(setup, 0xEB1F03FF)
+    for i, word in enumerate((0x91000400, 0xF1000421, 0x54000040)):
+        put(tail + 4 * i, word)
+    b(tail + 12, setup)
+    put(exit_at, 0xD65F03C0)
+    for i in range(n):
+        at = nodes + i * spacing
+        target = tail if i + 1 == n else at + spacing
+        if kind == 0:
+            b(at, target)
+        elif kind in (1, 2):
+            put(at, 0x54000000 | ((((target - at) // 4) & 0x7FFFF) << 5) | (kind - 1))
+    return b"".join(w.to_bytes(4, "little") for w in words)
+
+
+def fnv1a64(data):
+    h = 0xCBF29CE484222325
+    for byte in data:
+        h = ((h ^ byte) * 0x100000001B3) & ((1 << 64) - 1)
+    return h
+
+
+def t7_crosses(at, length, line, ends):
+    return at // line != (at + length - (0 if ends else 1)) // line
+
+
+def t7_geometry(arch, kind, n, spacing, placement):
+    """Expected code-derived parameters of one layout."""
+    x86 = arch == "x86_64"
+    site = 4 if not x86 else (5 if kind == 0 else 6)
+    nodes = 64 + placement
+    tail = nodes + n * spacing
+    size = tail + (18 if x86 else 20)
+    exit_at = size - (1 if x86 else 4)
+    sites = [nodes + i * spacing for i in range(n)]
+    if x86:
+        other = [(6, 9), (15, 5), (22, 5), (tail + 3, 9), (tail + 12, 5), (exit_at, 1)]
+    else:
+        other = [(at, 4) for at in (12, 16, 20, tail + 8, tail + 12, exit_at)]
+    return {
+        "code_bytes": size, "site_bytes": site,
+        "executed_padding": n * (spacing - site) if kind in (2, 3) else 0,
+        "cross32_sites": sum(t7_crosses(at, site, 32, True) for at in sites),
+        "cross32_other": sum(t7_crosses(at, length, 32, True) for at, length in other),
+        "cross64_sites": sum(t7_crosses(at, site, 64, False) for at in sites),
+    }
+
+
+T7_BASE = ("kind", "N", "spacing", "placement", "traversals", "skipped", "reason")
+T7_CODE = ("code_bytes", "site_bytes", "executed_padding", "generated_branches",
+           "cross32_sites", "cross32_other", "cross64_sites", "code_hash", "entry")
+
+
+def check_t7_params(records, variants):
+    """Test 7: each row's traversals and work follow the profile budget,
+    its code parameters and hash match an independently emitted layout,
+    its generated branch total follows the construction, and every timed
+    call returned its traversal count."""
+    meta = records[0]
+    rows = {k: v for (t, k), v in variants.items() if t == 7}
+    if not rows:
+        return
+    kernels = {k["id"]: k for k in by_type(records, "kernel")}
+    results = {t["variant"]: set() for t in by_type(records, "trial") if t["test"] == 7}
+    for t in by_type(records, "trial"):
+        if t["test"] == 7:
+            results[t["variant"]].add(t["result"])
+    emitted = 0
+    for k, v in rows.items():
+        prm = v["params"]
+        where = f"Test 7 {v['label']!r}"
+        # Code is emitted wherever the build has an emitter (also on non-Linux
+        # x86-64/AArch64, where it cannot run), so only measured rows need it.
+        check(set(prm) in (set(T7_BASE), set(T7_BASE + T7_CODE)) and
+              (prm.get("skipped") or set(prm) == set(T7_BASE + T7_CODE)),
+              f"{where}: params {sorted(prm)}, want {sorted(T7_BASE + T7_CODE)}")
+        n, kind, traversals = prm["N"], prm["kind"], prm["traversals"]
+        check(traversals == t7_budget(meta["profile"]) // n, f"{where}: {traversals} traversals")
+        label = f"N={n:4d} S={prm['spacing']:2d} P={prm['placement']:2d} {T7_KINDS[kind]}"
+        check(v["label"] == " ".join(label.split()), f"{where}: label differs from its cell")
+        if prm["skipped"]:
+            check(prm.get("entry", 0) == 0, f"{where}: skipped row has a mapping")
+            continue
+        check(v["work"] == n * traversals and v["unit"] == "site",
+              f"{where}: work {v['work']} {v['unit']}, want {n * traversals} site")
+        check(kernels.get(v["kernel"], {}).get("backend") == "generated-" + meta["arch"],
+              f"{where}: kernel {v['kernel']} is not this architecture's generated backend")
+        check(prm["entry"] > 0, f"{where}: no runtime entry address")
+        check(results.get(k) == {traversals}, f"{where}: results {results.get(k)}, want {traversals}")
+        code = t7_emit(meta["arch"], kind, n, prm["spacing"], prm["placement"])
+        check(prm["code_hash"] == fnv1a64(code), f"{where}: code hash differs from the re-emitted layout")
+        want = t7_geometry(meta["arch"], kind, n, prm["spacing"], prm["placement"])
+        want["generated_branches"] = ((0 if kind == 3 else n) + 2) * traversals + 2
+        for name, value in want.items():
+            check(prm[name] == value, f"{where}: {name} {prm[name]}, construction gives {value}")
+        emitted += 1
+    ok(f"Test 7: {len(rows)} rows have their grid parameters; {emitted} layouts re-emitted and matched")
+
+
+def check_t7_curve(records, variants, sections):
+    """Test 7's throughput table: one row per measured variant with its
+    cell, code bytes and the median trial's cycles per site and sites per
+    cycle (three decimals, "–" without cycles)."""
+    section = sections.get(7, "")
+    check(section.count(T7_CURVE) == 1, "Test 7: report must have one throughput table")
+    lines = []
+    for line in section[section.index(T7_CURVE):].splitlines()[1:]:
+        if line.startswith("|"):
+            lines.append(line)
+        elif lines:
+            break
+    table = "\n".join(lines)
+    trials = by_type(records, "trial")
+    rows = 0
+    for (test, variant), v in variants.items():
+        prm = v.get("params") or {}
+        if test != 7 or prm.get("skipped"):
+            continue
+        where = f"Test 7 throughput {v['label']}"
+        med = representative([t for t in trials if t["test"] == 7 and t["variant"] == variant])[0]
+        header, row = table_row(table, v["label"], "Cycles/site")
+        check(row is not None, f"{where}: no throughput row")
+        col = dict(zip(header, row))
+        cycles = med["counts"]["cycles"]
+        want = {
+            "Kind": T7_KINDS[prm["kind"]], "N": str(prm["N"]), "S": str(prm["spacing"]),
+            "P": str(prm["placement"]), "Code bytes": str(prm["code_bytes"]),
+            "Cycles/site": "–" if not cycles else f"{cycles / v['work']:.3f}",
+            "Sites/cycle": "–" if not cycles else f"{v['work'] / cycles:.3f}",
+        }
+        for name, cell in want.items():
+            check(col.get(name) == cell, f"{where}: {name} {col.get(name)}, median trial gives {cell}")
+        rows += 1
+    check(len(lines) - 2 == rows, f"Test 7: throughput table has {len(lines) - 2} rows for {rows} variants")
+    return rows
+
+
 MASK64 = (1 << 64) - 1
 
 
@@ -772,7 +1029,7 @@ def check_report(records, variants, path):
             if p['cost_shown']:
                 summaries.append(cost_line(p))
         actual = [line for line in section.splitlines() if line.startswith('**') and
-                  ' per data branch (blocks ' not in line and line != LOOP_CURVE and
+                  ' per data branch (blocks ' not in line and line not in (LOOP_CURVE, T7_CURVE) and
                   not line.startswith('**Effective user-cycle rate during measurements:**')]
         check(sorted(actual) == sorted(summaries), f'Test {test}: summary lines differ (missing, unexpected or duplicate summary)')
     rows = 0
@@ -815,6 +1072,8 @@ def check_report(records, variants, path):
             lines += check_threshold_note(variants, sections, test)
     if any(t["test"] == 6 for t in trials):
         lines += check_loop_curve(records, variants, sections)
+    if any(t["test"] == 7 for t in trials):
+        lines += check_t7_curve(records, variants, sections)
     if any(t["test"] == 5 for t in trials):
         lines += check_t5_matrix(records, variants, sections)
     check(rows, "report check compared no table rows")
@@ -900,6 +1159,7 @@ def main():
         check_pair_inputs(records, variants)
         check_bias(variants)
         check_loop_params(variants)
+        check_t7_params(records, variants)
         check_t5_params(variants)
         check_site_stats(records, variants)
         check_exposure(records, variants)

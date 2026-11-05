@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Negative integrity checks using the retained standard-profile example."""
+"""Negative integrity checks using the retained example exports."""
 import copy
 import importlib.util
 from pathlib import Path
@@ -111,6 +111,112 @@ class IntegrityTests(unittest.TestCase):
         stats[0]['period'] += 1
         with self.assertRaisesRegex(checker.Failure, 'reconstructed streams'):
             checker.check_site_stats(self.records, variants)
+
+
+
+class ThroughputTests(unittest.TestCase):
+    """Test 7 rejections, on the revision-5 Test 7 example."""
+
+    def setUp(self):
+        self.records = checker.load(ROOT / 'examples/i5-8350U-test7-standard.jsonl')
+        self.variants = {(v['test'], v['variant']): v for v in self.records if v['type'] == 'variant'}
+
+    def row(self, label):
+        return next(v for v in self.variants.values() if v['label'] == label)
+
+    def test_example_passes(self):
+        checker.check_structure(self.records)
+        checker.check_t7_params(self.records, self.variants)
+        checker.check_report(self.records, self.variants, ROOT / 'examples/i5-8350U-test7-standard.md')
+
+    def test_changed_code_is_caught(self):
+        self.row('N= 64 S= 8 P= 0 taken')['params']['code_hash'] ^= 1
+        with self.assertRaisesRegex(checker.Failure, 're-emitted layout'):
+            checker.check_t7_params(self.records, self.variants)
+
+    def test_boundary_and_branch_counts(self):
+        for name in ('cross32_sites', 'generated_branches', 'executed_padding'):
+            with self.subTest(name=name):
+                records = copy.deepcopy(self.records)
+                variants = {(v['test'], v['variant']): v for v in records if v['type'] == 'variant'}
+                row = next(v for v in variants.values() if v['label'] == 'N= 64 S=32 P=28 not-taken')
+                row['params'][name] += 1
+                with self.assertRaisesRegex(checker.Failure, f'{name} .* construction gives'):
+                    checker.check_t7_params(records, variants)
+
+    def test_wrong_result_is_caught(self):
+        v = self.row('N= 64 S= 8 P= 0 jump')['variant']
+        trial = next(t for t in self.records if t['type'] == 'trial' and t['test'] == 7 and t['variant'] == v)
+        trial['result'] += 1
+        with self.assertRaisesRegex(checker.Failure, 'results'):
+            checker.check_t7_params(self.records, self.variants)
+
+    def test_cell_outside_grid(self):
+        self.row('N= 64 S= 8 P= 0 fill')['params']['spacing'] = 12
+        with self.assertRaisesRegex(checker.Failure, 'grid cell'):
+            checker.check_structure(self.records)
+
+    def test_half_skipped_pair(self):
+        prm = self.row('N=1024 S=64 P=28 fill')['params']
+        prm['skipped'], prm['reason'] = 1, 2
+        with self.assertRaisesRegex(checker.Failure, 'numbered|partly skipped'):
+            checker.check_structure(self.records)
+
+    def skip_pair(self, kinds):
+        """The export as if the last geometry's pair of `kinds` had failed to
+        map: its rows skipped (reason 2) and numbered after the measured
+        rows, their trials and pair record gone, sequences renumbered."""
+        records = copy.deepcopy(self.records)
+        rows = [r for r in records if r['type'] == 'variant' and r['test'] == 7]
+        last = max(rows, key=lambda r: r['variant'])['params']
+        cell = (last['N'], last['placement'], last['spacing'])
+        gone = {r['variant'] for r in rows if r['params']['kind'] in kinds and
+                (r['params']['N'], r['params']['placement'], r['params']['spacing']) == cell}
+        stay = sorted(r['variant'] for r in rows if r['variant'] not in gone)
+        renumber = {old: new for new, old in enumerate(stay + sorted(gone))}
+        out = []
+        for r in records:
+            if r['type'] in ('trial', 'pair') and r['test'] == 7 and (
+                    r.get('variant') in gone or r.get('a') in gone):
+                continue
+            if r.get('test') == 7:
+                for key in ('variant', 'a', 'b'):
+                    if key in r:
+                        r[key] = renumber[r[key]]
+            if r['type'] == 'variant' and r['test'] == 7 and r['variant'] >= len(stay):
+                r.update(kernel=None, work=0)
+                r['params'].update(skipped=1, reason=2, entry=0)
+            out.append(r)
+        trials = [r for r in out if r['type'] == 'trial']
+        for seq, t in enumerate(trials):
+            t['seq'] = seq
+        pairs = [r for r in out if r['type'] == 'pair']
+        for n, pr in enumerate(pairs):
+            for t in trials:
+                if t['pair'] == pr['pair']:
+                    t['pair'] = n
+            pr['pair'] = n
+        return out
+
+    def test_one_skipped_pair_per_geometry(self):
+        for kinds in ((0, 1), (2, 3)):
+            with self.subTest(kinds=kinds):
+                records = self.skip_pair(kinds)
+                checker.check_structure(records)
+                checker.check_pairs(records)
+                variants = {(v['test'], v['variant']): v for v in records if v['type'] == 'variant'}
+                checker.check_t7_params(records, variants)
+
+    def test_backend_skip_needs_a_none_backend(self):
+        kernel = next(k for k in self.records if k['type'] == 'kernel' and k['id'] == 'layout_chain')
+        kernel['backend'] = 'none'
+        with self.assertRaisesRegex(checker.Failure, 'backend skip state'):
+            checker.check_structure(self.records)
+
+    def test_test7_needs_revision_5(self):
+        self.records[0]['revision'] = 4
+        with self.assertRaisesRegex(checker.Failure, 'revision 5'):
+            checker.check_structure(self.records)
 
 
 if __name__ == '__main__':

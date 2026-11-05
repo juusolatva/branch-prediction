@@ -6,6 +6,33 @@
  * serve only perf counter reads (test_read asserts when it runs out of
  * samples).  If branch_bench.c starts calling read() or ioctl() for anything
  * else, e.g. sysfs, make the stubs pass those calls through. */
+#define _DEFAULT_SOURCE   /* before any system header; branch_bench.c sets it again */
+#if defined(__linux__) && defined(__ELF__) && defined(__LP64__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && \
+    (defined(__x86_64__) || defined(__aarch64__))
+/* Test 7's executable mappings, with injectable failures. */
+#  include <sys/mman.h>
+#  include <sys/types.h>
+static int layout_fail_after = -1;   /* this many calls succeed, then one fails */
+static int layout_fail_kind;         /* 1: mmap fails, 2: mprotect fails */
+static int layout_fail_now(int kind)
+{
+    if (layout_fail_kind != kind || layout_fail_after < 0) return 0;
+    return layout_fail_after-- == 0;
+}
+static void *perf_test_mmap(void *a, size_t n, int prot, int flags, int fd, off_t off)
+{
+    return layout_fail_now(1) ? MAP_FAILED : mmap(a, n, prot, flags, fd, off);
+}
+static int perf_test_mprotect(void *a, size_t n, int prot)
+{
+    return layout_fail_now(2) ? -1 : mprotect(a, n, prot);
+}
+#  define LAYOUT_MMAP perf_test_mmap
+#  define LAYOUT_MPROTECT perf_test_mprotect
+#  define LAYOUT_MUNMAP munmap
+#endif
+#undef _DEFAULT_SOURCE
 #define main benchmark_main
 #define read test_read
 #define ioctl test_ioctl
@@ -892,6 +919,67 @@ static void t5_skips(void)
     puts("ok   Test 5 skips: backend and budget reasons, profile grids fit");
 }
 
+/* Test 7: every profile's grid, boundary counts, branch totals, and pairs
+ * skipped whole (measured first) when a mapping fails. */
+static void t7_layouts(void)
+{
+    static const int want[] = { 8, 64, 320 };
+    T7Row *t = calloc(T7_MAX_ROWS, sizeof *t);
+    assert(t);
+    for (int prof = PROFILE_QUICK; prof <= PROFILE_RESEARCH; prof++) {
+        const T7Profile *p = &t7_profiles[prof];
+        assert(t7_count(p) == want[prof] && t7_rows(p, t) == want[prof]);
+        for (int i = 0; i < want[prof]; i++)
+            assert(t[i].traversals * t[i].spec.nodes == p->budget && t[i].spec.kind == i % T7_KINDS);
+    }
+#if T7_ARCH == LAYOUT_X86
+    T7Row r;
+    memset(&r, 0, sizeof r);
+    r.spec = (LayoutSpec){ LAYOUT_X86, LAYOUT_TAKEN, 64, 32, 28 };
+    assert(layout_geometry(&r.spec, &r.info) == LAYOUT_OK);
+    /* Line offsets alternate 28 and 60: every site crosses 32, half cross 64. */
+    assert(t7_cross_sites(&r, 32, 1) == 64 && t7_cross_sites(&r, 64, 0) == 32);
+    r.spec.placement = 60;
+    r.spec.spacing = 64;
+    assert(layout_geometry(&r.spec, &r.info) == LAYOUT_OK);
+    assert(t7_cross_sites(&r, 64, 0) == 64);
+    r.spec.placement = 0;
+    r.spec.spacing = 8;
+    r.spec.kind = LAYOUT_JUMP;
+    assert(layout_geometry(&r.spec, &r.info) == LAYOUT_OK);
+    assert(t7_cross_sites(&r, 32, 1) == 0 && t7_cross_other(&r) == 0);
+    r.spec.kind = LAYOUT_NOT_TAKEN;
+    r.spec.spacing = 26;   /* 6-byte sites ending at offsets 32k, from site 3 on */
+    assert(layout_geometry(&r.spec, &r.info) == LAYOUT_OK);
+    assert(t7_cross_sites(&r, 32, 1) > 0);
+#endif
+#if LAYOUT_EXEC
+    begin_test(7);
+    const int n = t7_rows(&t7_profiles[PROFILE_QUICK], t);
+    layout_fail_kind = 1;      /* row 2 (not-taken) fails: its pair with fill skips */
+    layout_fail_after = 2;
+    t7_prepare_all(t, n);
+    assert(t[0].skip == T7_MEASURED && t[1].skip == T7_MEASURED);
+    assert(t[2].skip == T7_SKIP_MAP && t[3].skip == T7_SKIP_MAP);
+    assert(!t[3].map.base && t[4].skip == T7_MEASURED);
+    assert(t7_number(t, n) == n - 2 && t[2].variant == n - 2 && t[4].variant == 2);
+    for (int i = 0; i < n; i++) if (t[i].skip == T7_MEASURED) assert(layout_chain(&t[i].map, 3) == 3);
+    t7_release(t, n);
+    t7_rows(&t7_profiles[PROFILE_QUICK], t);
+    layout_fail_kind = 2;      /* row 1 (taken) cannot become executable */
+    layout_fail_after = 1;
+    t7_prepare_all(t, n);
+    assert(t[0].skip == T7_SKIP_PROTECT && t[1].skip == T7_SKIP_PROTECT && !t[0].map.base);
+    assert(t[2].skip == T7_MEASURED);
+    t7_release(t, n);
+    layout_fail_kind = 0;
+    layout_fail_after = -1;
+    variant_count = 0;
+#endif
+    free(t);
+    puts("ok   Test 7 grids, boundary counts and whole-pair mapping skips");
+}
+
 /* A wrong fastest observation must invalidate a run even when the median
  * and a second comparison's observations are correct. */
 static void every_checksum(void)
@@ -961,6 +1049,7 @@ int main(void)
     t5_inputs();
     t5_training();
     t5_skips();
+    t7_layouts();
     every_checksum();
     return 0;
 }

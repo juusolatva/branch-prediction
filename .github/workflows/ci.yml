@@ -69,7 +69,7 @@ jobs:
           python3 - "$RUNNER_TEMP/layout-nonlinux" <<'PY'
           import json, pathlib, sys
           rows = [json.loads(p.read_text()) for p in pathlib.Path(sys.argv[1]).glob('layout-*.json')]
-          assert len(rows) == 68
+          assert len(rows) == 85
           assert all(r['execution_status'] == 'unsupported-backend' and r['runtime_entry'] is None for r in rows)
           PY
 
@@ -362,25 +362,29 @@ jobs:
           grep -q '"governor":"performance"' "$dir/run.jsonl"
           grep -q '"hypervisor":true' "$dir/run.jsonl"
           grep -Eq '^\| C= 16 \| 16 \| [0-9]+ \| [0-9]+ \| [0-9]+\.[0-9]{3} \| [0-9]+\.[0-9]{3} \|$' "$dir/t6.md"
+          grep -Eq '^\| N= 64 S= 8 P= 0 jump \| jump \| 64 \| 8 \| 0 \| [0-9]+ \| [0-9]+\.[0-9]{3} \| [0-9]+\.[0-9]{3} \|$' "$dir/t7.md"
           # Only some counters open.  Tests 1-2 come first: the shim fails the
           # first and third counter reads, and their four measurements absorb
           # them.  Test 5's misses matrices and Test 6's Misses/loop curve
-          # column need misses, the cycles matrices and Cycles/iter cycles.
+          # column need misses, the cycles matrices, Cycles/iter and Test 7's
+          # throughput columns cycles.
           # check_export.py must accept both runs.
-          FAKE_PERF_EVENTS=misses ./branch_bench_cov -t 1 -t 2 -t 5 -t 6 $SMALL_RUN --profile quick -o "$dir/part.md" --json "$dir/part.jsonl"
+          FAKE_PERF_EVENTS=misses ./branch_bench_cov -t 1 -t 2 -t 5 -t 6 -t 7 $SMALL_RUN --profile quick -o "$dir/part.md" --json "$dir/part.jsonl"
           grep -q '^\*\*Misses per data branch' "$dir/part.md"
           if grep -q '^\*\*Cycles per data branch' "$dir/part.md"; then
             echo "Test 5 cycles matrix printed without the cycle counter"; exit 1
           fi
           grep -Eq '^\| C= 16 \| .* \| – \| [0-9]+\.[0-9]{3} \|$' "$dir/part.md"
+          grep -Eq '^\| N= 64 S= 8 P= 0 jump \| jump \| .* \| – \| – \|$' "$dir/part.md"
           python3 .github/scripts/check_export.py "$dir/part.jsonl" --report "$dir/part.md"
-          FAKE_PERF_EVENTS=branches,cycles ./branch_bench_cov -t 1 -t 2 -t 5 -t 6 $SMALL_RUN --profile quick -o "$dir/part.md" --json "$dir/part.jsonl"
+          FAKE_PERF_EVENTS=branches,cycles ./branch_bench_cov -t 1 -t 2 -t 5 -t 6 -t 7 $SMALL_RUN --profile quick -o "$dir/part.md" --json "$dir/part.jsonl"
           python3 .github/scripts/check_export.py "$dir/part.jsonl" --report "$dir/part.md"
           if grep -q 'Misses per data branch' "$dir/part.md"; then
             echo "Test 5 misses matrix printed without the miss counter"; exit 1
           fi
           grep -q '^\*\*Cycles per data branch' "$dir/part.md"
           grep -Eq '^\| C= 16 \| .* \| [0-9]+\.[0-9]{3} \| – \|$' "$dir/part.md"
+          grep -Eq '^\| N= 64 S= 8 P= 0 jump \| jump \| .* \| [0-9]+\.[0-9]{3} \| [0-9]+\.[0-9]{3} \|$' "$dir/part.md"
 
       # Covers perf_stop()'s error paths, which need failing counter reads.
       - name: Perf regression tests with coverage
