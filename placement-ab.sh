@@ -43,6 +43,7 @@ arch=$(uname -m)
 for n in ${rounds:-1} "$trials" "$max_placements" $pads; do
     case $n in ''|*[!0-9]*) echo "not a non-negative integer: '$n'" >&2; exit 1 ;; esac
 done
+[ "${rounds:-1}" -ge 1 ] || { echo "ROUNDS must be at least 1" >&2; exit 1; }
 [ "${pads%% *}" = 0 ] || { echo "PADS must start with 0 (the ordinary build)" >&2; exit 1; }
 test_args=()
 for t in $tests; do
@@ -101,7 +102,19 @@ case $arch in
 esac
 commit=$(git describe --always --dirty 2>/dev/null) || commit=""
 
-build() {  # pad -> $out/build/pad-P, its manifest and normalized kernels
+finish() {  # archive the output, whatever happened, and exit
+    tar -czf "$out.tar.gz" "$out"
+    sha256sum "$out.tar.gz" >"$out.tar.gz.sha256"
+    cat "$out.tar.gz.sha256"
+    if [ "$failed" -ne 0 ]; then
+        echo "Some builds, runs or checks FAILED; the archive keeps their output." >&2
+        exit 1
+    fi
+    echo "All runs and checks passed: $out.tar.gz"
+    exit 0
+}
+
+build() {  # pad -> $out/build/pad-P, its manifest, offsets and normalized kernels
     local pad=$1 bin="$out/build/pad-$1" extra=()
     if [ "$pad" -ne 0 ]; then
         printf '__asm__(".text\\n\\t.skip %d\\n");\n' "$pad" >"$out/build/placement-pad-$pad.h"
@@ -110,17 +123,24 @@ build() {  # pad -> $out/build/pad-P, its manifest and normalized kernels
     local recorded="$flags${extra:+ -include placement-pad-$pad.h}"
     # shellcheck disable=SC2086  # $flags is meant to split into words
     gcc $flags "${extra[@]}" -DBUILD_FLAGS="\"$recorded\"" -DBUILD_COMMIT="\"$commit\"" \
-        -o "$bin" branch_bench.c
-    python3 .github/scripts/code_manifest.py "$bin" --output "$bin.code.json"
-    python3 "$helper" signature "$bin.code.json" >"$bin.signature"
-    python3 "$helper" kernels "$bin" >"$bin.kernels.txt"
+        -o "$bin" branch_bench.c \
+    && python3 .github/scripts/code_manifest.py "$bin" --output "$bin.code.json" \
+    && python3 "$helper" signature "$bin.code.json" >"$bin.signature" \
+    && python3 "$helper" summary "$bin.code.json" >"$bin.summary" \
+    && python3 "$helper" kernels "$bin" >"$bin.kernels.txt"
 }
+
+failed=0
 
 kept=()
 declare -A seen=()
 for pad in $pads; do
     [ ${#kept[@]} -lt "$max_placements" ] || break
-    build "$pad"
+    if ! build "$pad" >"$out/build/pad-$pad.build.txt" 2>&1; then
+        echo "FAILED: build of pad $pad (see $out/build/pad-$pad.build.txt)" >&2
+        failed=1
+        finish
+    fi
     sig=$(cat "$out/build/pad-$pad.signature")
     if [ -n "${seen[$sig]:-}" ]; then
         echo "pad $pad: same line offsets as pad ${seen[$sig]}, skipped"
@@ -129,21 +149,25 @@ for pad in $pads; do
     fi
     seen[$sig]=$pad
     kept+=("$pad")
-    echo "pad $pad: $sig"
+    echo "pad $pad: $(cat "$out/build/pad-$pad.summary")"
 done
 # The control shares pad 0's offsets, so check before adding it.
 if [ ${#kept[@]} -lt 2 ]; then
     echo "FAILED: the pads gave only one line-offset placement; try other PADS" \
          "or a larger MAX_PLACEMENTS" >&2
-    exit 1
+    failed=1
+    finish
 fi
 if [ "$control" = 1 ] && [[ " ${kept[*]} " != *" 64 "* ]]; then
-    build 64
+    if ! build 64 >"$out/build/pad-64.build.txt" 2>&1; then
+        echo "FAILED: build of pad 64 (see $out/build/pad-64.build.txt)" >&2
+        failed=1
+        finish
+    fi
     kept+=(64)
-    echo "pad 64 (control): $(cat "$out/build/pad-64.signature")"
+    echo "pad 64 (control): $(cat "$out/build/pad-64.summary")"
 fi
 
-failed=0
 for pad in "${kept[@]}"; do
     if ! cmp -s "$out/build/pad-0.kernels.txt" "$out/build/pad-$pad.kernels.txt"; then
         echo "FAILED: pad $pad changed the kernels' instructions (see $out/build)" >&2
@@ -162,7 +186,7 @@ for pad in "${kept[@]}"; do
         fi
     fi
 done
-[ "$failed" -eq 0 ] || { echo "Builds failed their checks; no runs started." >&2; exit 1; }
+[ "$failed" -eq 0 ] || { echo "Builds failed their checks; no runs started." >&2; finish; }
 
 run() {  # round, pad
     local base="$out/round-$1-pad-$2" bin="$out/build/pad-$2"
@@ -197,7 +221,6 @@ sys.exit(0 if ok else 1)' "$base.jsonl" "$cpu" >>"$base.check.txt" 2>&1; then
 # one placement. A full design is n rounds for n builds, 2n for odd n.
 count=${#kept[@]}
 rounds=${rounds:-$((count % 2 ? 2 * count : count))}
-[ "$rounds" -ge 1 ] || { echo "ROUNDS must be at least 1" >&2; exit 1; }
 echo "rounds=$rounds builds=${kept[*]}" >>"$out/environment.txt"
 mapfile -t schedule < <(python3 "$helper" order "$count" "$rounds")
 for ((r = 1; r <= rounds; r++)); do
@@ -213,11 +236,4 @@ if [ "$failed" -eq 0 ]; then
         failed=1
     fi
 fi
-tar -czf "$out.tar.gz" "$out"
-sha256sum "$out.tar.gz" >"$out.tar.gz.sha256"
-cat "$out.tar.gz.sha256"
-if [ "$failed" -ne 0 ]; then
-    echo "Some runs or checks FAILED; the archive keeps their output." >&2
-    exit 1
-fi
-echo "All runs and checks passed: $out.tar.gz"
+finish

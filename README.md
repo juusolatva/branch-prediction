@@ -374,7 +374,7 @@ To test whether placement alone changes a machine's Tests 1–4 results, run
 `./placement-ab.sh` on a clean checkout. It builds run.sh's binary several
 times, each with one top-level `.skip P` at the start of `.text` (through
 `-include`, so the source is unchanged), keeps up to three pads that give new
-kernel line offsets plus pad 64 as a control (pad 0's offsets at other
+line offsets (over every kernel and leaf in the code manifest) plus pad 64 as a control (pad 0's offsets at other
 absolute addresses), and requires at least two distinct line offsets
 before adding the control and every build's kernel instructions,
 normalized for addresses, PC-relative displacements and JCC padding, to equal

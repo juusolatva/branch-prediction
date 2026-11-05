@@ -3,7 +3,9 @@
 kernel disassembly and the analysis of a same-session placement A/B.
 
 Usage:
-  placement_ab.py signature MANIFEST     line offsets (link address % 64)
+  placement_ab.py signature MANIFEST     line offsets (link address % 64) of
+                                         every kernel and leaf in the manifest
+  placement_ab.py summary MANIFEST       the same for the main kernels only
   placement_ab.py kernels BINARY         kernel instructions without
                                          addresses, displacements or padding
   placement_ab.py order BUILDS ROUNDS    run order, one line of build
@@ -27,7 +29,8 @@ import re
 import subprocess
 import sys
 
-# Kernels of Tests 1-6 (Test 3's leaves are summarized by leaf_0).
+# Kernels shown in summaries (Test 3's leaves by leaf_0); placement
+# comparisons use every symbol in the manifest.
 KERNELS = ('sum_threshold', 'count_decisions', 'dispatch_indexed', 'leaf_0', 'sum_branchless',
            'pattern_sites_1', 'loop_exit', 'loop_exit_body2')
 RUN_NAME = re.compile(r'round-(\d+)-pad-(\d+)$')
@@ -37,6 +40,11 @@ MIN_CHANGE = 0.02
 
 
 def signature(manifest):
+    return ' '.join(f"{s['name']}={s['link_address'] % 64}"
+                    for s in sorted(manifest['symbols'], key=lambda s: s['name']))
+
+
+def summary_line(manifest):
     symbols = {s['kernel']: s['link_address'] for s in manifest['symbols']}
     return ' '.join(f'{k}={symbols[k] % 64}' for k in KERNELS if k in symbols)
 
@@ -49,6 +57,10 @@ def kernels(binary):
     names += r'|pattern_sites_\d+|leaf_\d+'
     dump = subprocess.check_output([os.environ.get('OBJDUMP', 'objdump'), '-d', '--no-show-raw-insn',
                                     binary], text=True)
+    # On AArch64 '#' starts an immediate operand and comments start with '//';
+    # in x86-64 AT&T syntax '#' only starts a comment.
+    arm = re.search(r'file format \S*aarch64', dump[:1000]) is not None
+    comment = r'\s+//.*$' if arm else r'\s+(#|//).*$'
     out, inside = [], False
     for line in dump.splitlines():
         header = re.match(r'^[0-9a-f]+ <([^>]+)>:$', line)
@@ -60,7 +72,7 @@ def kernels(binary):
         if not inside or not re.match(r'^\s*[0-9a-f]+:\s', line):
             continue
         insn = re.sub(r'^\s*[0-9a-f]+:\s*', '', line)
-        insn = re.sub(r'\s+(#|//).*$', '', insn)                  # objdump comments
+        insn = re.sub(comment, '', insn)                          # objdump comments
         insn = re.sub(r'\b(cs|ds)\s+', '', insn)                  # JCC padding prefixes
         if re.fullmatch(r'(data16\s+)*(nop[wl]?|xchg\s+%ax,%ax)\b.*', insn):
             continue
@@ -130,7 +142,8 @@ def load_run(path):
 
 def analyze(directory):
     directory = Path(directory)
-    placements = {}  # pad -> signature
+    placements = {}  # pad -> signature (every symbol)
+    offsets_text = {}  # pad -> summary line
     shifts = {}  # pad -> sum_threshold link address
     values = collections.defaultdict(lambda: collections.defaultdict(dict))  # metric, pad, round
     runs_by_pad = collections.defaultdict(set)
@@ -143,6 +156,7 @@ def analyze(directory):
         runs_by_pad[pad].add(round_)
         manifest = json.loads(path.with_suffix('.code.json').read_text())
         placements.setdefault(pad, signature(manifest))
+        offsets_text.setdefault(pad, summary_line(manifest))
         shifts.setdefault(pad, next(s['link_address'] for s in manifest['symbols']
                                     if s['kernel'] == 'sum_threshold'))
         if placements[pad] != signature(manifest):
@@ -188,7 +202,8 @@ def analyze(directory):
                      for p in directory.glob('round-*-pad-*.jsonl') if RUN_NAME.fullmatch(p.stem)})
     summary = dict(host=metas[0].get('cpu'), compiler=metas[0].get('compiler'),
                    commit=metas[0].get('commit'), rounds=len(rounds), runs=len(metas),
-                   placements={str(p): placements[p] for p in pads},
+                   placements={str(p): offsets_text[p] for p in pads},
+                   signatures={str(p): placements[p] for p in pads},
                    shift_bytes={str(p): shifts[p] - shifts[pads[0]] for p in pads},
                    min_change=MIN_CHANGE, metrics=rows, incomplete=incomplete)
     (directory / 'analysis.json').write_text(json.dumps(summary, indent=2) + '\n')
@@ -199,7 +214,7 @@ def analyze(directory):
     print('| Pad (bytes) | Shift (bytes) | Kernel line offsets (link address % 64) |\n'
           '| ---: | ---: | --- |')
     for pad in pads:
-        print(f"| {pad} | {summary['shift_bytes'][str(pad)]} | {placements[pad]} |")
+        print(f"| {pad} | {summary['shift_bytes'][str(pad)]} | {offsets_text[pad]} |")
     for pad in pads:
         same = [p for p in pads if p > pad and placements[p] == placements[pad]]
         if same and all(placements[q] != placements[pad] for q in pads if q < pad):
@@ -234,7 +249,7 @@ def analyze(directory):
 
 
 def main():
-    commands = {'signature': 3, 'kernels': 3, 'analyze': 3, 'order': 4}
+    commands = {'signature': 3, 'summary': 3, 'kernels': 3, 'analyze': 3, 'order': 4}
     if len(sys.argv) < 2 or commands.get(sys.argv[1]) != len(sys.argv):
         print(__doc__, file=sys.stderr)
         return 2
@@ -243,6 +258,8 @@ def main():
         order(int(argument), int(sys.argv[3]))
     elif command == 'signature':
         print(signature(json.loads(Path(argument).read_text())))
+    elif command == 'summary':
+        print(summary_line(json.loads(Path(argument).read_text())))
     elif command == 'kernels':
         sys.stdout.write(kernels(argument))
     else:
