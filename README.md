@@ -305,12 +305,35 @@ exposure: 512 is a fixed preparation budget, not a universal steady-state
 claim. This evidence supports retaining the existing profiles; it does not
 recreate the missing historical pilot exports. Raw archives stay local.
 
+The [2026-11-05 revision-6 analysis](docs/hardware-evidence-2026-11-05/README.md)
+repeats that campaign on the same machines, with Tests 7–8 (24 runs,
+71,784 trials, all checks passing). Compared against the 2026-11-01
+binaries, which have identical inputs and kernel instructions, it finds:
+
+- Where a kernel had moved within its 64-byte line, Tests 1–4 ratios
+  differed by up to a third. On the Pi, Test 1's slowdown went from 4.37 to
+  3.85 after its kernel moved 4 bytes, while Pi kernels that did not move
+  reproduced to a median 0.0%. On the i5-8350U, sorted branchless/branch
+  crossed 1. Placement is the best-supported explanation; two campaigns five
+  days apart do not isolate it.
+- Some Tests 7–8 layouts entered a slow state for a whole run (up to 44×)
+  under WSL2 and on the Pi, but not on the Intel machines.
+- On the Pi, Test 7's fill control is about one cycle per site slower than
+  a not-taken branch.
+
+Compare kernel line offsets before comparing builds, and repeat Tests 7–8
+rows across runs.
+
 ### Known limitations
 
 - Code placement is not replicated: each kernel has one layout, so an
   alignment effect cannot be told apart from a predictor effect (planned
   for Stage 4's layout tools). Test 7 varies placement within a page
-  deliberately, but each layout still has one mapping per run.
+  deliberately, but each layout still has one mapping per run. The
+  2026-11-05 evidence suggests the effect is large: identical kernels at
+  another line offset differed in equal-work ratios and effective costs by
+  up to a third, and some layouts kept a run-long slow state that other runs
+  did not reproduce.
 - Cache residency is not measured. Test 5's footprint per cell is fixed
   and reported, but larger N also means more code.
 - In Test 5 the block and pass loop branches are counted with the data
