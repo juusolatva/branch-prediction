@@ -3620,6 +3620,12 @@ static void layout_unmap(LayoutMapping *m)
 
 static const char *const t7_kind_names[T7_KINDS] = { "jump", "taken", "not-taken", "fill" };
 
+/* A kind's name; every caller passes a grid kind, the bound keeps it visible. */
+static const char *t7_kind_name(int kind)
+{
+    return kind >= 0 && kind < T7_KINDS ? t7_kind_names[kind] : "?";
+}
+
 static const unsigned t7_n_quick[] = { 64 };
 static const unsigned t7_n_std[]   = { 64, 1024 };
 static const unsigned t7_n_res[]   = { 16, 64, 256, 1024, 4096 };
@@ -3761,7 +3767,7 @@ static void t7_prepare(T7Row *r, const size_t *order)
     default:
         fprintf(stderr, "Internal error: Test 7 layout N=%zu S=%zu P=%zu %s: %s\n",
                 r->spec.nodes, r->spec.spacing, r->spec.placement,
-                t7_kind_names[r->spec.kind], layout_status(status));
+                t7_kind_name(r->spec.kind), layout_status(status));
         exit(1);
     }
 }
@@ -3883,7 +3889,7 @@ static char t7_ratio_console[T7_MAX_ROWS / 2][56];
 static void t7_label(const T7Row *r, char *buf, size_t n)
 {
     snprintf(buf, n, "N=%4zu S=%2zu P=%2zu %s", r->spec.nodes, r->spec.spacing,
-             r->spec.placement, t7_kind_names[r->spec.kind]);
+             r->spec.placement, t7_kind_name(r->spec.kind));
 }
 
 /* Measures the pair a → b (jump → taken, fill → not-taken) of one geometry. */
@@ -3913,7 +3919,7 @@ static void t7_cell(char *buf, size_t n, int has, u64 num, u64 den)
 
 /* The throughput table: per measured row, cycles per site and sites per
  * cycle of its median trial. */
-static void t7_curve(FILE *report, const T7Row *t, int n, const ReportRow *rows)
+static void t7_curve(FILE *report, const T7Row *t, int n, const ReportRow *rows, int measured)
 {
     printf("\n  Throughput by layout:\n  %-30s %-9s %5s %3s %3s %10s %12s %12s\n",
            "Variant", "Kind", "N", "S", "P", "Code bytes", "Cycles/site", "Sites/cycle");
@@ -3923,7 +3929,7 @@ static void t7_curve(FILE *report, const T7Row *t, int n, const ReportRow *rows)
                         "|---|---|---:|---:|---:|---:|---:|---:|\n");
     for (int i = 0; i < n; i++) {
         const T7Row *r = &t[i];
-        if (r->skip != T7_MEASURED) continue;
+        if (r->skip != T7_MEASURED || r->variant < 0 || r->variant >= measured) continue;
         const ReportRow *row = &rows[r->variant];
         const int has = result_has(&row->r, CTR_CYCLES);
         const u64 cycles = row->r.counts[CTR_CYCLES];
@@ -3933,13 +3939,13 @@ static void t7_curve(FILE *report, const T7Row *t, int n, const ReportRow *rows)
         t7_cell(cps, sizeof cps, has, cycles, sites);
         t7_cell(spc, sizeof spc, has, sites, cycles);
         printf("  %-30s %-9s %5zu %3zu %3zu %10zu %12s %12s\n", row->label,
-               t7_kind_names[r->spec.kind], r->spec.nodes, r->spec.spacing,
+               t7_kind_name(r->spec.kind), r->spec.nodes, r->spec.spacing,
                r->spec.placement, r->info.bytes, cps, spc);
         if (report) {
             fputs("| ", report);
             fputs_collapsed(report, row->label);
             fprintf(report, " | %s | %zu | %zu | %zu | %zu | %s | %s |\n",
-                    t7_kind_names[r->spec.kind], r->spec.nodes, r->spec.spacing,
+                    t7_kind_name(r->spec.kind), r->spec.nodes, r->spec.spacing,
                     r->spec.placement, r->info.bytes, cps, spc);
         }
     }
@@ -3976,10 +3982,11 @@ static void t7_emit_skipped(FILE *report, const T7Row *t, int n)
     };
     int count[4] = { 0, 0, 0, 0 };
     for (int i = 0; i < n; i++) {
-        if (t[i].skip == T7_MEASURED) continue;
+        const int skip = t[i].skip;
+        if (skip < T7_SKIP_BACKEND || skip > T7_SKIP_PROTECT) continue;
         log_variant(t[i].variant, t7_labels[i], &none);
         t7_params(&t[i]);
-        count[t[i].skip]++;
+        count[skip]++;
     }
     for (int k = 1; k < 4; k++) {
         if (!count[k]) continue;
@@ -4007,7 +4014,8 @@ static void run_test7(FILE *report)
     if (!rows || !works || !pairs) { perror("calloc"); exit(1); }
     for (int i = 0; i < n; i++) {
         t7_label(&t[i], t7_labels[i], sizeof t7_labels[i]);
-        if (t[i].skip == T7_MEASURED) rows[t[i].variant].label = t7_labels[i];
+        const int v = t[i].variant;
+        if (t[i].skip == T7_MEASURED && v >= 0 && v < measured) rows[v].label = t7_labels[i];
     }
     for (int k = 0; 2 * k < n; k++) {
         const T7Row *a = &t[(k / 2) * T7_KINDS + t7_pair_a[k % 2]];
@@ -4024,12 +4032,12 @@ static void run_test7(FILE *report)
         if (pairs[k] < 0) continue;
         const LayoutSpec *s = &t[(k / 2) * T7_KINDS].spec;
         snprintf(t7_ratio_md[k], sizeof t7_ratio_md[k], "N=%zu S=%zu P=%zu: %s vs %s",
-                 s->nodes, s->spacing, s->placement, t7_kind_names[t7_pair_b[k % 2]],
-                 t7_kind_names[t7_pair_a[k % 2]]);
+                 s->nodes, s->spacing, s->placement, t7_kind_name(t7_pair_b[k % 2]),
+                 t7_kind_name(t7_pair_a[k % 2]));
         snprintf(t7_ratio_console[k], sizeof t7_ratio_console[k], "  %.47s: ", t7_ratio_md[k]);
         emit_pair_ratio(report, t7_ratio_console[k], t7_ratio_md[k], pairs[k], "");
     }
-    if (measured) t7_curve(report, t, n, rows);
+    if (measured) t7_curve(report, t, n, rows, measured);
     t7_notes(report);
     t7_release(t, n);
     free(t);
