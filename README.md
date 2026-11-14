@@ -11,8 +11,6 @@ This repository, `branch-bench-private`, was created from `branch-bench` (previo
 
 Serena has been removed from this repository because its token usage outweighed its benefits. Agent guidance is maintained in [AGENTS.md](AGENTS.md), which [CLAUDE.md](CLAUDE.md) also includes; development does not require Serena or its memories.
 
-Measurement and workload terms are defined in [GLOSSARY.md](GLOSSARY.md).
-
 ## The tests
 
 1. **Threshold Sum** sums the bytes above 128 in a sorted and a shuffled copy of the same random array, and prints how many bytes per pass are above 128 (about half).

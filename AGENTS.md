@@ -8,8 +8,6 @@ This is `branch-bench-private`, a new repository created from `branch-bench` (pr
 
 Serena was removed because its token usage outweighed its benefits. Do not depend on Serena tools or `.serena/memories/`, or recreate their setup as part of routine work. Keep project guidance here; `CLAUDE.md` includes this file.
 
-Use [GLOSSARY.md](GLOSSARY.md) for measurement and workload terminology; keep implementation guidance here.
-
 ## Project Overview
 
 `branch_bench` is a single-file C microbenchmark ([`branch_bench.c`](branch_bench.c)) designed to measure the real CPU performance penalties associated with branch mispredictions across modern processor pipelines.
