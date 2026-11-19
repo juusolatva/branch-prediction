@@ -12,7 +12,7 @@ It ships in two benchmark revisions, so that every revision number names
 one measured protocol:
 
 - **Revision 7:** the fixed loop alignment (implemented 2026-11-19).
-- **Revision 8:** Tests 7–8 layout replication.
+- **Revision 8:** Tests 7–8 layout replication (implemented 2026-11-20).
 
 ## Why
 
@@ -288,17 +288,17 @@ this contract:
 
 Revision 8:
 
-- [ ] Replica mapping (`layout_prepare_all()` maps R copies,
+- [x] Replica mapping (`layout_prepare_all()` maps R copies,
   replica-major), per-replica variants, pairs and parameters, alternating
   measurement order, growable `pair_info[]`, `MAX_PARAMS` 20.
-- [ ] Replica summary in the curve tables and the ratio lines (median and
+- [x] Replica summary in the curve tables and the ratio lines (median and
   range over replicas), replica-dependence flag, thresholds in meta.
-- [ ] `check_export.py`: revision 8, replica grid and numbering, equal
+- [x] `check_export.py`: revision 8, replica grid and numbering, equal
   static parameters and re-emitted bytes per replica, distinct entries
   with equal page offsets, mapping order, summaries and flags; negative
   fixtures in `check_export_test.py` and `smoke_test.sh` (a changed
   replica summary cell, a duplicated entry, a missing replica).
-- [ ] `perf_test.c` (replica grids, partial replica skips after injected
+- [x] `perf_test.c` (replica grids, partial replica skips after injected
   `mmap`/`mprotect` failures, order), smoke/CI greps, README Profiles
   table and revision-8 migration section, AGENTS.md, PLAN.md.
 - [ ] Hardware: a revision-8 `collect-evidence.sh` campaign on the four
