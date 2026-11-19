@@ -17,8 +17,9 @@ recreates the 2026-11-01 build's offsets for every Tests 1–4 symbol, so the
 earlier campaign's placement and the later one ran side by side; most of the
 differences between the campaigns reappear, but not all. On the Raspberry
 Pi 4 a 32-byte shift changes nothing. Its earlier difference came from a
-4-byte move that GCC's default alignment cannot reproduce, so it remains
-open (see [Follow-up](#follow-up)).
+4-byte move that GCC's default alignment cannot reproduce. The
+[2026-11-18 follow-up](../placement-ab-2026-11-18/README.md) reproduced it
+with `ALIGN=4`: on the Pi, the phase within a 16-byte block matters.
 
 ## Runs and integrity
 
@@ -180,8 +181,9 @@ within their ranges (T1 shuffled/sorted 3.850–3.876 against 3.845–3.859, T1
 cost 20.20–20.21 against 20.20–20.21). The 2026-11-01 difference (T1 ratio
 4.37 → 3.85, T2 1/2 ratio 2.39 → 2.61, T4 sorted 0.83 → 0.72) came with a
 4-byte move of `sum_threshold` and `count_decisions` (36 → 32), a change of
-phase within a 16-byte fetch block that a 32-byte shift preserves. Whether
-that move explains it is still open.
+phase within a 16-byte fetch block that a 32-byte shift preserves. The
+[2026-11-18 follow-up](../placement-ab-2026-11-18/README.md) showed that this
+move explains it.
 
 ## Conclusions
 
@@ -217,7 +219,9 @@ counts. To test whether 4-byte phases matter on the Pi, run on seuranta:
 ALIGN=4 PADS="0 4 8 12" MAX_PLACEMENTS=4 ./placement-ab.sh
 ```
 
-This covers every 4-byte phase within a 16-byte block for every kernel,
+[Run on 2026-11-18](../placement-ab-2026-11-18/README.md): every Pi
+difference between the campaigns reappeared with the 4-byte move alone.
+The run covers every 4-byte phase within a 16-byte block for every kernel,
 plus the pad-64 control: five builds, a full Williams design of ten rounds
 (about 5.5 hours at 6.5 minutes per run). `ROUNDS=5` halves that but
 balances only the positions. On x86-64, `ALIGN` does not give exact shifts,

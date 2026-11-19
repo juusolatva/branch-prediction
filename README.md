@@ -48,7 +48,7 @@ Being static, the binaries run on any Linux of that architecture, including musl
 bin=$(ls branch_bench-*-linux-"$(uname -m)")
 sha256sum -c "$bin.sha256"
 chmod +x "$bin"
-./"$bin" -n 6 -o report.md
+./"$bin" -n 5 -o report.md
 ```
 
 `gh attestation verify <file> --repo juusolatva/branch-bench-private` checks that a binary was built by this repository's release workflow. Authenticate with an account that has access to this private repository.
@@ -528,7 +528,7 @@ fails and 3 when `mprotect` fails.
 
 The current entries in [RESULTS.md](RESULTS.md) are default-size runs
 with `-n 6` on an otherwise idle machine (except the older runs under
-`# OLD RESULTS`). Write the report to a separate
+`# OLD RESULTS`). New entries use `-n 5`. Write the report to a separate
 file (never `-o RESULTS.md`) and paste its `## <CPU>` section under
 `# NEW RESULTS`, or under `# VPS RESULTS` for a virtual server. The report
 records the compiler (and, when built by `./run.sh`, the flags and commit),
@@ -541,7 +541,7 @@ Keep revision 6 runs in a clearly labelled subsection, separate from the
 historical revision 1 data. When adding the first newer entry, update the
 RESULTS.md opening notice so “all entries” no longer describes revision 1.
 For all eight tests use
-`./run.sh --hard -n 6 -o hard.md` and give that run its own subsection;
+`./run.sh --hard -n 5 -o hard.md` and give that run its own subsection;
 its final effective user-cycle rate covers all eight tests.
 
 ## Interpreting the results
