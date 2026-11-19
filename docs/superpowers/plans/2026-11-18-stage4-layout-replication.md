@@ -1,11 +1,12 @@
-# Stage 4, fourth milestone: layout replication for Tests 7 and 8 (draft)
+# Stage 4, fourth milestone: layout replication for Tests 7 and 8, fixed kernel loop alignment
 
-Status: **draft for review, not implemented.** This contract covers the
+Status: **decided 2026-11-19, not implemented.** This contract covers the
 fourth Stage 4 checklist item in `PLAN.md`, layout replication, for the
-generated-code tests only (Tests 7 and 8). It does not cover the optional
-front-end PMU groups. Placement replication for the static kernels of
-Tests 1–6 is out of scope here; "Placement evidence" below says what the
-placement A/Bs mean for it.
+generated-code tests (Tests 7 and 8). For the static asm kernels of
+Tests 1–6, which cannot be moved at run time, revision 7 instead fixes the
+inner loops' alignment, so that placement stops changing between builds
+(see "Static kernels: fixed loop alignment"). The optional front-end PMU
+groups are not part of it.
 
 ## Why
 
@@ -32,9 +33,10 @@ because the benchmark chooses its addresses at run time.
 - Tests 7 and 8 keep their ids (`branch-throughput`, `taken-working-set`)
   and go to test revision 2. They stay opt-in; the default selection is
   still Tests 1–4.
-- `BENCH_REVISION` 7, `profile_revision` 4. Tests 1–6 keep their kernels,
-  inputs, grids and protocol, but kernel addresses can move, so the
-  revision rule applies as usual. Revision-6 Test 7/8 rows are one
+- `BENCH_REVISION` 7, `profile_revision` 4. Tests 1–6 keep their inputs,
+  grids and protocol, and their kernels keep their instructions, but the
+  asm kernels' inner loops get a fixed alignment, so revision-6 and
+  revision-7 numbers of every test are not comparable. Revision-6 Test 7/8 rows are one
   replica each and are not comparable with revision-7 rows. Comparing
   them would compare one sample with a distribution.
 - The export stays schema 2. Replication adds variants, pairs and
@@ -130,7 +132,8 @@ each profile gains a replica count.
 | research | 4 | 1280 | 384 |
 
 Cost: the standard i5-8350U pilots took 29 s (Test 7) and 40 s (Test 8)
-at `-n 6`, so R = 4 makes about 2 and 2.7 minutes. Research scales the
+at `-n 6`. With R = 4 and `-n 5`, the trial count planned for new
+RESULTS.md entries, that makes about 1.7 and 2.2 minutes. Research scales the
 same way. Mapped memory is R times today's: about 5 MiB for Test 7 and
 44 MiB for Test 8 in standard, 44 and 60 MiB in research. Host copies are
 shared, so they do not grow. Quick's R = 2 keeps small boards usable.
@@ -160,38 +163,67 @@ than R measured replicas reports the summary over those and its count.
   Rejected because `entry` and the representative trial would then mix
   addresses, which is exactly what replication is meant to separate.
 
-## Decisions for review
+## Decisions (2026-11-19)
 
-1. **Report size:** with one variant per replica, the research Test 7
-   rows table has 1280 lines. Recommendation: list them all in the
-   Markdown report (it is the evidence) and keep the curve table one row
-   per geometry. The alternative is to list replica rows only in the
-   export and give the report the summary table alone.
-2. **R:** 4 for standard and research. Research could take 8 at about
-   twice the run time. Recommendation: 4, decided after the first hardware
-   run shows how often spread appears.
-3. **Threshold flag:** keep the 2026-11-05 thresholds (1.25 spread, 10%
-   range), or report the spread only, without a flag. Recommendation:
-   keep the flag; it makes the run-long state visible within a single run.
-4. **Static-kernel placement** (Tests 1–6), now that the placement A/Bs
-   have isolated it:
-   - (a) Align each asm kernel's inner loop to 64 bytes (`.p2align 6`
-     inside the asm block). Placement then no longer moves with unrelated
-     edits or compilers, so builds become comparable. It is still one
-     placement per kernel and could be a slow one on some core. Phase 0 is
-     fast for both 24-byte loops on the Pi and avoids `count_decisions`'
-     slow offset 32 on x86-64. On x86-64 it has to stay compatible with
-     the JCC padding, and it changes Tests 1–6 numbers (a revision bump,
-     which revision 7 has anyway).
-   - (b) Keep the code as it is. `placement-ab.sh` measures the
-     distribution, and every comparison checks line offsets and 16-byte
-     phases first.
-   - (c) Replicate in the benchmark through generated copies of the
-     kernels. That means a new backend for Tests 1–6 and new checks.
+1. **Report size:** every replica row is listed in the Markdown report,
+   because the report is the evidence. The research Test 7 rows table
+   then has 1280 lines. The curve table keeps one row per geometry, with
+   the replica summary.
+2. **R:** 4 for standard and research, 2 for quick. New RESULTS.md entries
+   move from `-n 6` to `-n 5`.
+3. **Replica-dependence flag:** kept, with the 2026-11-05 thresholds
+   (spread above 1.25, every replica's trial range within 10%).
+4. **Static-kernel placement:** fixed loop alignment, below. Generated
+   copies of the static kernels (a new backend for Tests 1–6) and leaving
+   the code as it is were rejected. `placement-ab.sh` stays the tool for
+   measuring how much placement matters.
 
-   Recommendation: (a) in revision 7 together with this contract, with
-   `placement-ab.sh` kept for distributions. Choose it only after a
-   placement A/B of the aligned build on the four machines.
+## Static kernels: fixed loop alignment
+
+The placement A/Bs ([2026-11-05](../../placement-ab-2026-11-05/README.md),
+[2026-11-18](../../placement-ab-2026-11-18/README.md)) showed that where a
+static kernel's loop sits changes Tests 1–4 by up to 2× on x86-64 and 20%
+on the Raspberry Pi 4, with identical instructions. Any unrelated edit
+could move it, so two builds were comparable only after checking their
+line offsets and 16-byte phases.
+
+1. **Change:** each asm kernel whose inner loop is the measured work
+   (`sum_threshold`, `sum_branchless`, `count_decisions`,
+   `pattern_sites_N`, `loop_exit`, `loop_exit_body2`) aligns the start of
+   its inner loop to 64 bytes with `.p2align 6` inside its asm block. The
+   padding comes before the loop and is not executed per element. The
+   instructions stay the same.
+2. **Why 64 bytes:** a line boundary is also a 32- and 16-byte boundary,
+   so the loop has the same phase at every granularity the A/Bs found to
+   matter, and no loop shorter than 64 bytes crosses a line. The A/Bs
+   recorded function offsets, so the loop phases follow from the
+   disassembly:
+   - Pi: phase 0 was fast for both 24-byte loops (`sum_threshold`,
+     `sum_branchless`, two 16-byte blocks), but `count_decisions` at
+     phase 0 runs at 5.5 cycles per element against 5.0 at phase 12.
+   - x86-64: in today's build `count_decisions`' 19-byte loop starts 18
+     bytes into the function, so the slow function offset 32 put the loop
+     across a line boundary. At 64-byte alignment it cannot cross one.
+
+   It is still one placement per kernel and may be slow on another core;
+   the aligned-build A/B (item 6) records how it compares with today's.
+3. **x86-64 JCC padding:** `run.sh`'s `-malign-branch` flags keep padding
+   jumps off 32-byte boundaries. With the loop at a line boundary, the
+   loop's position no longer depends on code before it, but jumps inside
+   the loop may still get padding. `check_jcc.sh` must still list none.
+4. **Not covered:** `dispatch_indexed` (Test 3) and its leaves are C;
+   their placement stays as GCC chooses, and its line offsets stay
+   in the manifests. The C fallback kernels keep their compiler placement.
+5. **Checks:** a new `check_kernels.sh` rule (or `code_manifest.py`
+   field) requires each listed kernel's inner-loop start to be 64-byte
+   aligned in the final binary, with a negative fixture. The export's
+   kernel records can then declare `loop_align: 64`.
+6. **Acceptance before adopting it:** a placement A/B of the aligned build
+   on the four machines (`placement-ab.sh` with pads that move the
+   functions but, with the alignment, not the loops) must show that the
+   pads no longer separate Tests 1, 2, 4 and 6. Test 3 is expected to
+   still move. A placement A/B can also compare the aligned build with
+   today's code to show which machines get faster or slower.
 
 ## Placement evidence
 
@@ -207,12 +239,15 @@ this contract:
   short loop spans. Test 7's chains are not short loops, and the revision-6
   Pi rows did not change between P = 0 and P = 28. Phase 8 is not covered;
   add it only if a run shows a phase effect in Test 7.
-- **Static kernels: decision 4 below.** Placement is now isolated as a
-  first-order variable for Tests 1–4 on all four machines. Replication
-  within one run is not possible for the static kernels, because they
-  cannot be moved at run time without generated code.
+- **Static kernels:** placement is now isolated as a first-order
+  variable for Tests 1–4 on all four machines, which is why revision 7
+  fixes the asm kernels' loop alignment (decision 4).
 
-## Deliverables (when approved)
+## Deliverables
+
+- [ ] Fixed 64-byte inner-loop alignment in the asm kernels, its
+  `check_kernels.sh` rule and negative fixture, and the aligned-build
+  placement A/B on the four machines (accepted before the rest ships).
 
 - [ ] Replica mapping (`layout_prepare_all()` maps R copies,
   replica-major), per-replica variants, pairs and parameters, alternating
