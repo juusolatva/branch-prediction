@@ -404,7 +404,10 @@ builds are not run.sh's, so only the comparison between pads counts.
 `ROUNDS`, `TRIALS`, `TESTS`, `PADS`, `MAX_PLACEMENTS`, `CONTROL`, `ALIGN` and
 `BENCH_CPU` override the defaults (both
 scripts take `BENCH_CPU`, not `CPU`, because openSUSE's `/etc/profile`
-exports `CPU` as the machine name). A Tests 1–4 run
+exports `CPU` as the machine name). Pinning chooses the CPU but does not
+keep other processes off it or off its hyperthread sibling, so run on an
+idle machine: check `uptime` first, and read the archived `*.load.txt`
+files afterwards. A Tests 1–4 run
 with `-n 6` takes about 1.5 minutes on the Ryzen 5 9600X and 6.5 on the
 Raspberry Pi 4. With GCC's two offsets plus the control, the defaults make
 18 runs (three builds, six rounds), about 30 minutes and two hours
@@ -457,8 +460,9 @@ the compiler's placement. Tests 7–8 layout replication, from the same
 will be revision 8. The export stays schema 2;
 `check_export.py` reads revisions 4–7. The [aligned-build placement
 A/B](docs/placement-ab-2026-11-19/README.md) on the four machines found
-no placement effect left in Tests 1, 2, 4 and 6 (Test 3's kernels did
-not move), and records which old placement each machine's revision-7
+no line-offset effect left in Tests 1, 2, 4 and 6 (Test 3's kernels did
+not move; on Haswell, Test 6 still depends on `loop_exit`'s absolute
+address), and records which old placement each machine's revision-7
 numbers correspond to.
 
 ### Revision 6 migration

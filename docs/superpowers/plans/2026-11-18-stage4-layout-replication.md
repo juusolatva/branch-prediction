@@ -252,7 +252,11 @@ line offsets and 16-byte phases.
    and Test 3 did not move either. Against the earlier A/Bs, the aligned
    placement is the fast one for `count_decisions` on Zen 5 and Skylake
    and the slow phase on the Pi, and the slow one for `sum_threshold` on
-   Skylake.
+   Skylake. On Haswell, Test 6's `loop_exit` separated between two
+   builds with the same line offsets (its loop at a 4 KiB page start
+   against 64 bytes later, misses unchanged): an absolute-address effect
+   that line alignment cannot remove, accepted and documented on
+   2026-11-20.
 
 ## Placement evidence
 
@@ -279,8 +283,8 @@ this contract:
   `BENCH_REVISION` 7 (2026-11-19).
 - [x] The aligned-build placement A/B on the four machines (accepted
   before the rest ships): [2026-11-19](../../placement-ab-2026-11-19/README.md),
-  passed on licepad, seuranta and taistelu (palvelin inconclusive under
-  load).
+  passed for line offset and phase on all four machines; palvelin's
+  Test 6 separated between equal line offsets (absolute address).
 
 Revision 8:
 
