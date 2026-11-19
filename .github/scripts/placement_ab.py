@@ -155,16 +155,21 @@ def load_run(path):
         if t['type'] == 'trial':
             trials[t['test'], t['variant']].append(t)
     metrics, measured = {}, {}  # metric -> value, metric -> kernels it measures
+    shared = collections.defaultdict(list)  # Tests 7-8 replicas share a ratio label
     for p in rows:
         if p['type'] != 'pair':
             continue
         label = f"T{p['test']} {p['ratio_label']}"
         kernels_ = {variants[p['test'], p[side]]['kernel'] for side in ('a', 'b')}
-        metrics[f'ratio: {label}'] = p['slowdown']
+        shared[f'ratio: {label}'].append(p['slowdown'])
         measured[f'ratio: {label}'] = kernels_
         if p['effective_cost'] is not None and p['cost_status'] == 'resolved':
             metrics[f'cost: {label}'] = p['effective_cost']
             measured[f'cost: {label}'] = kernels_
+    for name, values in shared.items():  # one pair, or the median over replicas as reported
+        values.sort()
+        n = len(values)
+        metrics[name] = values[n // 2] if n % 2 else (values[n // 2 - 1] + values[n // 2]) / 2
     for key, ts in trials.items():
         rep = sorted(ts, key=lambda t: t['time_ms'])[(len(ts) - 1) // 2]
         v = variants[key]

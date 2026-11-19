@@ -919,15 +919,19 @@ static void t5_skips(void)
     puts("ok   Test 5 skips: backend and budget reasons, profile grids fit");
 }
 
-/* Test 7: every profile's grid, boundary counts, branch totals, and pairs
- * skipped whole (measured first) when a mapping fails. */
+/* Test 7: every profile's grid and replica count, boundary counts, branch
+ * totals, replica rows and mapping order, and a replica's pair skipped
+ * whole (measured first) when one of its mappings fails. */
 static void t7_layouts(void)
 {
     static const int want[] = { 8, 64, 320 };
+    static const int replicas[] = { 2, 4, 4 };
     LayoutRow *t = calloc(T7_MAX_ROWS, sizeof *t);
     assert(t);
     for (int prof = PROFILE_QUICK; prof <= PROFILE_RESEARCH; prof++) {
         const T7Profile *p = &t7_profiles[prof];
+        assert(p->replicas == replicas[prof] && t8_profiles[prof].replicas == replicas[prof]);
+        assert(p->replicas <= LAYOUT_MAX_REPLICAS && want[prof] <= T7_MAX_GEOMS);
         assert(t7_count(p) == want[prof] && t7_rows(p, t) == want[prof]);
         for (int i = 0; i < want[prof]; i++)
             assert(t[i].traversals * t[i].spec.nodes == p->budget && t[i].spec.kind == i % T7_KINDS);
@@ -955,29 +959,45 @@ static void t7_layouts(void)
 #endif
 #if LAYOUT_EXEC
     begin_test(7);
-    const int n = t7_rows(&t7_profiles[PROFILE_QUICK], t);
-    layout_fail_kind = 1;      /* row 2 (not-taken) fails: its pair with fill skips */
+    const T7Profile *q = &t7_profiles[PROFILE_QUICK];
+    LayoutRow geoms[8];
+    int ga[4], gb[4], pa[8], pb[8];
+    const int g = t7_rows(q, geoms);
+    const int pairs = layout_replica_pairs(ga, gb, t7_pairs(g, ga, gb), q->replicas, pa, pb);
+    const int n = layout_replicate(geoms, g, q->replicas, t);
+    assert(g == 8 && n == 16 && pairs == 8);
+    /* Rows are row-major (geometry, replica), mappings replica-major; pair
+     * k * R + r is geometry pair k (jump → taken, fill → not-taken) at r. */
+    for (int i = 0; i < n; i++)
+        assert(t[i].replica == i % 2 && t[i].mapping_order == (i % 2) * g + i / 2);
+    assert(pa[0] == 0 && pb[0] == 2 && pa[1] == 1 && pb[1] == 3);
+    assert(pa[2] == 6 && pb[2] == 4 && pa[3] == 7 && pb[3] == 5);
+    layout_fail_kind = 1;      /* mapping 2 (not-taken, replica 0) fails: that replica's pair skips */
     layout_fail_after = 2;
-    { int pa[4], pb[4]; layout_prepare_all(t, n, pa, pb, t7_pairs(n, pa, pb)); }
-    assert(t[0].skip == LAYOUT_MEASURED && t[1].skip == LAYOUT_MEASURED);
-    assert(t[2].skip == LAYOUT_SKIP_MAP && t[3].skip == LAYOUT_SKIP_MAP);
-    assert(!t[3].map.base && t[4].skip == LAYOUT_MEASURED);
-    assert(layout_number(t, n) == n - 2 && t[2].variant == n - 2 && t[4].variant == 2);
+    layout_prepare_all(t, n, q->replicas, pa, pb, pairs);
+    for (int i = 0; i < 4; i++) assert(t[i].skip == LAYOUT_MEASURED);
+    assert(t[4].skip == LAYOUT_SKIP_MAP && t[6].skip == LAYOUT_SKIP_MAP && !t[6].map.base);
+    assert(t[5].skip == LAYOUT_MEASURED && t[7].skip == LAYOUT_MEASURED);
+    /* One emitted copy per geometry, mapped at a distinct address per replica. */
+    assert(t[1].code == t[0].code && t[1].map.base && t[1].map.base != t[0].map.base);
+    assert(layout_number(t, n) == n - 2 && t[4].variant == n - 2 && t[6].variant == n - 1);
+    assert(t[5].variant == 4 && t[7].variant == 5);
     for (int i = 0; i < n; i++) if (t[i].skip == LAYOUT_MEASURED) assert(layout_chain(&t[i].map, 3) == 3);
     layout_release(t, n);
-    t7_rows(&t7_profiles[PROFILE_QUICK], t);
-    layout_fail_kind = 2;      /* row 1 (taken) cannot become executable */
+    t7_rows(q, geoms);
+    layout_replicate(geoms, g, q->replicas, t);
+    layout_fail_kind = 2;      /* mapping 1 (taken, replica 0) cannot become executable */
     layout_fail_after = 1;
-    { int pa[4], pb[4]; layout_prepare_all(t, n, pa, pb, t7_pairs(n, pa, pb)); }
-    assert(t[0].skip == LAYOUT_SKIP_PROTECT && t[1].skip == LAYOUT_SKIP_PROTECT && !t[0].map.base);
-    assert(t[2].skip == LAYOUT_MEASURED);
+    layout_prepare_all(t, n, q->replicas, pa, pb, pairs);
+    assert(t[0].skip == LAYOUT_SKIP_PROTECT && t[2].skip == LAYOUT_SKIP_PROTECT && !t[0].map.base);
+    assert(t[1].skip == LAYOUT_MEASURED && t[3].skip == LAYOUT_MEASURED && t[4].skip == LAYOUT_MEASURED);
     layout_release(t, n);
     layout_fail_kind = 0;
     layout_fail_after = -1;
     variant_count = 0;
 #endif
     free(t);
-    puts("ok   Test 7 grids, boundary counts and whole-pair mapping skips");
+    puts("ok   Test 7 grids, replicas, boundary counts and per-replica pair skips");
 }
 
 /* Test 8: every profile's grid, a route that starts at site 0 and visits

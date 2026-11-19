@@ -16,8 +16,15 @@ its training.  Every Test 7 and 8 layout is emitted again here,
 independently of the C emitter (Test 8's routes rebuilt from the seed),
 and must match its recorded hash or input, size, boundary counts or route
 statistics, and branch totals.  Revision 4 exports (Tests 1-6), revision 5
-exports (also Test 7), revision 6 exports (also Test 8) and revision 7
-exports (fixed kernel loop alignment, same records) are accepted.
+exports (also Test 7), revision 6 exports (also Test 8), revision 7
+exports (fixed kernel loop alignment, same records) and revision 8 exports
+(Tests 7-8 replicated: every layout mapped R times, one row per geometry
+and replica) are accepted.  For revision 8 it also checks that a
+geometry's replicas share their bytes and page offsets at distinct
+addresses, that mappings were made replica-major and pairs measured
+replica by replica in alternating direction, and the ratio lines and
+curve tables' replica summaries (median, range, spread and the
+replica-dependence flag from the meta thresholds).
 
 Input records: every measured row of Tests 1-5 and 8 must have one.  Both rows of
 a pair must have equal work and, where recorded, equal item and
@@ -58,13 +65,17 @@ PROFILES = ("quick", "standard", "research")
 TEST_IDS = {1: "threshold-sum", 2: "bias-ordering", 3: "indirect-dispatch",
             4: "branch-vs-branchless", 5: "pattern-matrix", 6: "loop-exits",
             7: "branch-throughput", 8: "taken-working-set"}
-REVISIONS = (4, 5, 6, 7)
+REVISIONS = (4, 5, 6, 7, 8)
 FIRST_REVISION = {7: 5, 8: 6}   # tests added after revision 4
 T7_KINDS = ("jump", "taken", "not-taken", "fill")
 T7_PAIRS = ((0, 1), (3, 2))    # (control, tested) kinds of one geometry
 T7_CURVE = "**Throughput by layout:**"
 T8_ORDERS = ("sequential", "permuted")
 T8_CURVE = "**Working-set curve:**"
+REPLICATED = 8                  # first revision with layout replicas
+REPLICAS = {"quick": 2, "standard": 4, "research": 4}
+REPLICA_SPREAD_LIMIT = 1.25     # REPLICA_SPREAD_LIMIT / REPLICA_RANGE_LIMIT in C
+REPLICA_RANGE_LIMIT = 0.10
 COST_LABEL = "**Effective extra cycles per additional miss:**"
 
 
@@ -149,6 +160,17 @@ def expected_t7(profile):
     return [(n, p, s, k) for n in ns for p in ps for s in ss for k in range(len(T7_KINDS))]
 
 
+def layout_replicas(meta):
+    """Mappings per layout geometry: the profile's replicas from revision 8,
+    one before."""
+    return REPLICAS[meta["profile"]] if meta["revision"] >= REPLICATED else 1
+
+
+def replicated(grid, meta):
+    """A layout grid's rows, row-major: every geometry cell, then replica."""
+    return [c + (r,) for c in grid for r in range(layout_replicas(meta))]
+
+
 def t7_budget(profile):
     return 1 << (18 if profile == "quick" else 24)
 
@@ -200,18 +222,26 @@ def layout_variant_ids(records, variants, test, grid, cell, partner):
     return by_cell
 
 
+def t7_partner(kind):
+    return [b for a, b in T7_PAIRS if a == kind] + [a for a, b in T7_PAIRS if b == kind]
+
+
 def t7_variant_ids(records, variants):
+    """{(N, P, S, kind, replica): variant} of Test 7 (replica 0 before
+    revision 8)."""
     return layout_variant_ids(
-        records, variants, 7, expected_t7(records[0]["profile"]),
-        lambda prm: (prm.get("N"), prm.get("placement"), prm.get("spacing"), prm.get("kind")),
-        lambda c: c[:3] + tuple([b for a, b in T7_PAIRS if a == c[3]] + [a for a, b in T7_PAIRS if b == c[3]]))
+        records, variants, 7, replicated(expected_t7(records[0]["profile"]), records[0]),
+        lambda prm: (prm.get("N"), prm.get("placement"), prm.get("spacing"), prm.get("kind"),
+                     prm.get("replica", 0)),
+        lambda c: c[:3] + tuple(t7_partner(c[3])) + (c[4],))
 
 
 def t8_variant_ids(records, variants):
+    """{(N, S, order, replica): variant} of Test 8."""
     return layout_variant_ids(
-        records, variants, 8, expected_t8(records[0]["profile"]),
-        lambda prm: (prm.get("N"), prm.get("spacing"), prm.get("order")),
-        lambda c: c[:2] + (1 - c[2],))
+        records, variants, 8, replicated(expected_t8(records[0]["profile"]), records[0]),
+        lambda prm: (prm.get("N"), prm.get("spacing"), prm.get("order"), prm.get("replica", 0)),
+        lambda c: c[:2] + (1 - c[2], c[3]))
 
 
 def layout_skipped(variants, test, ids):
@@ -225,6 +255,11 @@ def check_structure(records):
     check(meta.get("schema") == 2, f"schema {meta.get('schema')}, want 2")
     check(meta.get("revision") in REVISIONS, f"revision {meta.get('revision')}, want one of {REVISIONS}")
     check(meta.get("profile") in PROFILES, f"profile {meta.get('profile')!r}, want one of {PROFILES}")
+    if meta["revision"] >= REPLICATED:
+        check(meta.get("profile_revision") == 4, f"profile_revision {meta.get('profile_revision')}, want 4")
+        check(meta.get("replica_spread_limit") == REPLICA_SPREAD_LIMIT and
+              meta.get("replica_range_limit") == REPLICA_RANGE_LIMIT,
+              "meta replica thresholds differ from the checker's")
     check(meta.get("results_ok") is True,
           "meta results_ok is not true: a kernel result differed from its reference")
     check(type(meta.get("trials")) is int and 1 <= meta["trials"] <= 99, "invalid trial count")
@@ -249,8 +284,9 @@ def check_structure(records):
     skipped = set()
     for n in selected:
         count = {1: 2, 2: 17, 3: 14, 4: 4, 5: len(expected_t5(meta['profile'])),
-                 6: len(expected_t6(meta['profile'])), 7: len(expected_t7(meta['profile'])),
-                 8: len(expected_t8(meta['profile']))}[n]
+                 6: len(expected_t6(meta['profile'])),
+                 7: len(expected_t7(meta['profile'])) * layout_replicas(meta),
+                 8: len(expected_t8(meta['profile'])) * layout_replicas(meta)}[n]
         size_skip = (n == 2 and meta["size"] % 16 != 0) or (n == 3 and meta["size"] % 64 != 0)
         want = set() if size_skip else set(range(count))
         got = {v for t, v in variants if t == n}
@@ -264,12 +300,12 @@ def check_structure(records):
             skipped |= layout_skipped(variants, 7, ids)
             # Each pair is measured or skipped on its own (layout_variant_ids()
             # checks that both members agree), so test its own control row.
-            layout_pairs = [(ids[c[:3] + (a,)], ids[c[:3] + (b,)]) for c in ids if c[3] == 0
-                            for a, b in T7_PAIRS if (7, ids[c[:3] + (a,)]) not in skipped]
+            layout_pairs = [(ids[c[:3] + (a, c[4])], ids[c[:3] + (b, c[4])]) for c in ids if c[3] == 0
+                            for a, b in T7_PAIRS if (7, ids[c[:3] + (a, c[4])]) not in skipped]
         if n == 8:
             ids = t8_variant_ids(records, variants)
             skipped |= layout_skipped(variants, 8, ids)
-            layout_pairs = [(ids[c], ids[c[:2] + (1,)]) for c in ids
+            layout_pairs = [(ids[c], ids[c[:2] + (1, c[3])]) for c in ids
                             if c[2] == 0 and (8, ids[c]) not in skipped]
         members = {1: [(0, 1)], 2: [(3*b+a, 3*b+2) for b in range(5) for a in (0, 1)],
                    3: [(2*i, 2*i+1) for i in range(7)], 4: [(0, 2), (0, 1), (2, 3)],
@@ -775,6 +811,17 @@ def t7_geometry(arch, kind, n, spacing, placement):
 T7_BASE = ("kind", "N", "spacing", "placement", "traversals", "skipped", "reason")
 T7_CODE = ("code_bytes", "site_bytes", "executed_padding", "generated_branches",
            "cross32_sites", "cross32_other", "cross64_sites", "code_hash", "entry")
+REPLICA_PARAMS = ("replica", "mapping_order")
+
+
+def layout_base(meta, base):
+    return base + (REPLICA_PARAMS if meta["revision"] >= REPLICATED else ())
+
+
+def layout_label(meta, geometry, prm):
+    """A layout row's label: its geometry's, plus " r<replica>" from revision 8."""
+    label = " ".join(geometry.split())
+    return f"{label} r{prm['replica']}" if meta["revision"] >= REPLICATED else label
 
 
 def check_t7_params(records, variants):
@@ -797,13 +844,14 @@ def check_t7_params(records, variants):
         where = f"Test 7 {v['label']!r}"
         # Code is emitted wherever the build has an emitter (also on non-Linux
         # x86-64/AArch64, where it cannot run), so only measured rows need it.
-        check(set(prm) in (set(T7_BASE), set(T7_BASE + T7_CODE)) and
-              (prm.get("skipped") or set(prm) == set(T7_BASE + T7_CODE)),
-              f"{where}: params {sorted(prm)}, want {sorted(T7_BASE + T7_CODE)}")
+        base = layout_base(meta, T7_BASE)
+        check(set(prm) in (set(base), set(base + T7_CODE)) and
+              (prm.get("skipped") or set(prm) == set(base + T7_CODE)),
+              f"{where}: params {sorted(prm)}, want {sorted(base + T7_CODE)}")
         n, kind, traversals = prm["N"], prm["kind"], prm["traversals"]
         check(traversals == t7_budget(meta["profile"]) // n, f"{where}: {traversals} traversals")
         label = f"N={n:4d} S={prm['spacing']:2d} P={prm['placement']:2d} {T7_KINDS[kind]}"
-        check(v["label"] == " ".join(label.split()), f"{where}: label differs from its cell")
+        check(v["label"] == layout_label(meta, label, prm), f"{where}: label differs from its cell")
         if prm["skipped"]:
             check(prm.get("entry", 0) == 0, f"{where}: skipped row has a mapping")
             continue
@@ -863,12 +911,119 @@ def check_layout_curve(records, variants, sections, test, heading, kind_column, 
     return rows
 
 
+def median(values):
+    """Median as median_of() in C: the mean of the middle two for even n."""
+    v = sorted(values)
+    n = len(v)
+    return v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2
+
+
+def replicated_ratio(records, test):
+    """Revision 8: whether a layout test's pairs share one ratio line per
+    geometry pair."""
+    return test in (7, 8) and records[0]["revision"] >= REPLICATED
+
+
+def layout_ratio_lines(records, test):
+    """A replicated layout test's ratio lines: per geometry pair (pairs that
+    share a ratio label), the median of the replica pairs' slowdowns and
+    their range over replicas."""
+    groups = {}
+    for p in by_type(records, "pair"):
+        if p["test"] == test:
+            check(p["ratio_label"] is not None and p["slowdown"] is not None,
+                  f"pair {p['pair']}: no ratio label or slowdown")
+            groups.setdefault(p["ratio_label"], []).append(p["slowdown"])
+    replicas = layout_replicas(records[0])
+    lines = []
+    for label, values in groups.items():
+        check(len(values) <= replicas, f"Test {test} {label!r}: {len(values)} pairs share the label")
+        tail = (" (1 replica)" if len(values) == 1 else
+                f" (median of {len(values)} replicas, {min(values):.2f}–{max(values):.2f}×)")
+        lines.append(f"**{label}:** {median(values):.2f}×{tail}")
+    return lines
+
+
+def trial_cycles(trial):
+    return (valid_counts(trial) or {}).get("cycles")
+
+
+def check_replica_curve(records, variants, sections, test, heading, kind_column, kind, unit):
+    """A replicated layout test's curve table: one row per geometry with
+    measured replicas: its cell and code bytes, the replica count, the
+    median, min and max over replicas of each replica's median-trial cycles
+    per unit, their spread (max / min), the replica-dependence flag (spread
+    above the meta limit while every replica's trials agree within the
+    range limit; "–" below three trials or without every trial's cycles),
+    and units per cycle at the median."""
+    section = sections.get(test, "")
+    check(section.count(heading) == 1, f"Test {test}: report must have one {heading} table")
+    lines = []
+    for line in section[section.index(heading):].splitlines()[1:]:
+        if line.startswith("|"):
+            lines.append(line)
+        elif lines:
+            break
+    table = "\n".join(lines)
+    meta = records[0]
+    trials = by_type(records, "trial")
+    per, rate = f"Cycles/{unit}", f"{unit.capitalize()}s/cycle"
+    rows = 0
+    for cell, replicas in layout_geometries(records, variants, test):
+        measured = [v for v in replicas.values() if not v["params"]["skipped"]]
+        if not measured:
+            continue
+        prm = measured[0]["params"]
+        label = measured[0]["label"].rsplit(" r", 1)[0]
+        where = f"Test {test} curve {label}"
+        values = []
+        state = 1 if meta["trials"] >= 3 else -1
+        for v in measured:
+            mine = [t for t in trials if t["test"] == test and t["variant"] == v["variant"]]
+            cycles = trial_cycles(representative(mine)[0])
+            if cycles:
+                values.append(cycles / v["work"])
+            if state < 0:
+                continue
+            each = [trial_cycles(t) for t in mine]
+            if not all(each):
+                state = -1
+            elif max(each) / min(each) - 1 > meta["replica_range_limit"]:
+                state = 0
+        want = {kind_column: kind(prm), "N": str(prm["N"]), "S": str(prm["spacing"]),
+                "P": str(prm.get("placement", 0)), "Code bytes": str(prm["code_bytes"]),
+                "Replicas": str(len(measured))}
+        if values:
+            mid, lo, hi = median(values), min(values), max(values)
+            want.update({per: f"{mid:.3f}", "Min": f"{lo:.3f}", "Max": f"{hi:.3f}",
+                         "Spread": f"{hi / lo:.2f}", rate: f"{1 / mid:.3f}",
+                         "Replica-dependent": "–" if state < 0 else
+                         ("yes" if state == 1 and hi / lo > meta["replica_spread_limit"] else "no")})
+        else:
+            want.update({name: "–" for name in (per, "Min", "Max", "Spread", rate,
+                                                 "Replica-dependent")})
+        header, row = table_row(table, label, per)
+        check(row is not None, f"{where}: no curve row")
+        col = dict(zip(header, row))
+        for name, value in want.items():
+            check(col.get(name) == value, f"{where}: {name} {col.get(name)}, replicas give {value}")
+        rows += 1
+    check(len(lines) - 2 == rows, f"Test {test}: curve has {len(lines) - 2} rows for {rows} geometries")
+    return rows
+
+
 def check_t7_curve(records, variants, sections):
+    if records[0]["revision"] >= REPLICATED:
+        return check_replica_curve(records, variants, sections, 7, T7_CURVE, "Kind",
+                                   lambda prm: T7_KINDS[prm["kind"]], "site")
     return check_layout_curve(records, variants, sections, 7, T7_CURVE, "Kind",
                               lambda prm: T7_KINDS[prm["kind"]], "site")
 
 
 def check_t8_curve(records, variants, sections):
+    if records[0]["revision"] >= REPLICATED:
+        return check_replica_curve(records, variants, sections, 8, T8_CURVE, "Order",
+                                   lambda prm: T8_ORDERS[prm["order"]], "jump")
     return check_layout_curve(records, variants, sections, 8, T8_CURVE, "Order",
                               lambda prm: T8_ORDERS[prm["order"]], "jump")
 
@@ -911,13 +1066,14 @@ def check_t8_params(records, variants):
     for k, v in rows.items():
         prm = v["params"]
         where = f"Test 8 {v['label']!r}"
-        check(set(prm) in (set(T8_BASE), set(T8_BASE + T8_CODE)) and
-              (prm.get("skipped") or set(prm) == set(T8_BASE + T8_CODE)),
-              f"{where}: params {sorted(prm)}, want {sorted(T8_BASE + T8_CODE)}")
+        base = layout_base(meta, T8_BASE)
+        check(set(prm) in (set(base), set(base + T8_CODE)) and
+              (prm.get("skipped") or set(prm) == set(base + T8_CODE)),
+              f"{where}: params {sorted(prm)}, want {sorted(base + T8_CODE)}")
         n, spacing, traversals = prm["N"], prm["spacing"], prm["traversals"]
         check(traversals == t7_budget(meta["profile"]) // n, f"{where}: {traversals} traversals")
         label = f"N={n:4d} S={spacing:2d} P= 0 {T8_ORDERS[prm['order']]}"
-        check(v["label"] == " ".join(label.split()), f"{where}: label differs from its cell")
+        check(v["label"] == layout_label(meta, label, prm), f"{where}: label differs from its cell")
         if prm["skipped"]:
             check(prm.get("entry", 0) == 0, f"{where}: skipped row has a mapping")
             continue
@@ -945,6 +1101,72 @@ def check_t8_params(records, variants):
             check(prm[name] == value, f"{where}: {name} {prm[name]}, construction gives {value}")
         emitted += 1
     ok(f"Test 8: {len(rows)} rows have their grid parameters; {emitted} routes rebuilt and matched")
+
+
+def layout_geometries(records, variants, test):
+    """Revision-8 rows of a layout test grouped by geometry, in grid order:
+    [(geometry cell, {replica: variant record})]."""
+    meta = records[0]
+    if test == 7:
+        ids, grid = t7_variant_ids(records, variants), expected_t7(meta["profile"])
+    else:
+        ids, grid = t8_variant_ids(records, variants), expected_t8(meta["profile"])
+    return [(c, {r: variants[(test, ids[c + (r,)])] for r in range(layout_replicas(meta))})
+            for c in grid]
+
+
+def check_layout_replication(records, variants, test):
+    """Revision 8: every geometry's replicas share their static parameters
+    (bytes, route, sizes, boundary counts) and their page offset at distinct
+    entry addresses; mapping order is replica-major (replica r of geometry
+    g is mapping r * G + g); and the pairs were measured replica by
+    replica, geometry pairs in grid order for even replicas and reversed
+    for odd ones."""
+    meta = records[0]
+    if meta["revision"] < REPLICATED or not any(t == test for t, _ in variants):
+        return
+    geoms = layout_geometries(records, variants, test)
+    static = {"replica", "mapping_order", "entry", "skipped", "reason"}
+    for g, (cell, rows) in enumerate(geoms):
+        where = f"Test {test} {cell}"
+        for r, v in rows.items():
+            check(v["params"]["mapping_order"] == r * len(geoms) + g,
+                  f"{where} r{r}: mapping order {v['params']['mapping_order']}, "
+                  f"replica-major gives {r * len(geoms) + g}")
+        measured = [v for v in rows.values() if not v["params"]["skipped"]]
+        if not measured:
+            continue
+        first = measured[0]
+        for v in measured[1:]:
+            same = {k: x for k, x in v["params"].items() if k not in static}
+            check(same == {k: x for k, x in first["params"].items() if k not in static} and
+                  v["input_hash"] == first["input_hash"],
+                  f"{where}: replicas differ in their static parameters or input")
+        entries = [v["params"]["entry"] for v in measured]
+        page = first["params"].get("page_size", 4096)
+        check(len(set(entries)) == len(entries), f"{where}: replicas share an entry address")
+        check(len({e % page for e in entries}) == 1, f"{where}: replicas differ in page offset")
+    # Measurement order: each pair by its first trial; its replica and the
+    # grid position of its control row.
+    grid_row = {}
+    for g, (cell, rows) in enumerate(geoms):
+        for r, v in rows.items():
+            grid_row[v["variant"]] = (g, r)
+    first_seq = {}
+    for t in by_type(records, "trial"):
+        if t["test"] == test:
+            first_seq[t["pair"]] = min(first_seq.get(t["pair"], t["seq"]), t["seq"])
+    pairs = sorted((p for p in by_type(records, "pair") if p["test"] == test),
+                   key=lambda p: first_seq[p["pair"]])
+    actual = [(grid_row[p["a"]][1], grid_row[p["a"]][0]) for p in pairs]
+    expected = []
+    for r in range(layout_replicas(meta)):
+        controls = sorted(g for rr, g in actual if rr == r)
+        expected += [(r, g) for g in (controls[::-1] if r % 2 else controls)]
+    check(actual == expected, f"Test {test}: pairs were not measured replica by replica in "
+          "alternating grid order")
+    ok(f"Test {test}: {len(geoms)} geometries x {layout_replicas(meta)} replicas: shared bytes "
+       "and page offsets at distinct entries, replica-major mapping, alternating measurement order")
 
 
 MASK64 = (1 << 64) - 1
@@ -1143,11 +1365,11 @@ def check_report(records, variants, path):
                     not (v.get('params') or {}).get('skipped')]
         actual = [row[0] for _, row in variant_table(section, 'Time (ms)')]
         check(sorted(actual) == sorted(expected), f'Test {test}: report row labels differ from variants (missing or duplicate table row)')
-        summaries = []
+        summaries = layout_ratio_lines(records, test) if replicated_ratio(records, test) else []
         for p in by_type(records, 'pair'):
             if p['test'] != test:
                 continue
-            if p['ratio_label'] and p['slowdown'] is not None:
+            if p['ratio_label'] and p['slowdown'] is not None and not replicated_ratio(records, test):
                 summaries.append(f"**{p['ratio_label']}:** {p['slowdown']:.2f}×")
             if p['cost_shown']:
                 summaries.append(cost_line(p))
@@ -1178,9 +1400,14 @@ def check_report(records, variants, path):
                   f"Test {test} {v['label']!r}: {name} {col.get(name)}, median trial gives {want}")
         rows += 1
     lines = 0
+    for test in (7, 8):
+        if replicated_ratio(records, test) and test in sections:
+            for want in layout_ratio_lines(records, test):
+                check(want + "\n" in sections[test], f"Test {test}: report lacks {want!r}")
+                lines += 1
     for p in by_type(records, "pair"):
         section = sections.get(p["test"], "")
-        if p["ratio_label"] and p["slowdown"] is not None:
+        if p["ratio_label"] and p["slowdown"] is not None and not replicated_ratio(records, p["test"]):
             want = f"**{p['ratio_label']}:** {p['slowdown']:.2f}×"
             check(want in section, f"Test {p['test']}: report lacks {want!r}")
             lines += 1
@@ -1286,6 +1513,8 @@ def main():
         check_loop_params(variants)
         check_t7_params(records, variants)
         check_t8_params(records, variants)
+        check_layout_replication(records, variants, 7)
+        check_layout_replication(records, variants, 8)
         check_t5_params(variants)
         check_site_stats(records, variants)
         check_exposure(records, variants)

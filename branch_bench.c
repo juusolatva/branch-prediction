@@ -101,7 +101,7 @@
 #define MAX_SIZE      (1UL << 30)  /* upper limit for --size                  */
 #define MAX_REPS      100000UL     /* upper limit for --reps                  */
 #define MAX_CPU       1023         /* highest CPU number for --cpu            */
-#define BENCH_REVISION 7           /* bumped whenever measurements change     */
+#define BENCH_REVISION 8           /* bumped whenever measurements change     */
 #define DEFAULT_SEED  0xdeadbeefcafe1234ULL  /* --seed default */
 
 /* Test 2: biases (each with its periodic word) and their common period */
@@ -577,7 +577,6 @@ typedef struct {
  * can be rebuilt from the trials.  The trial log grows only between tests
  * (reserve_trials()), so nothing is allocated while measuring.
  * ───────────────────────────────────────────────────────────────────────── */
-#define MAX_PAIRS         256
 #define TRAIN_RUNS        1         /* untimed runs before every measured trial */
 #define COST_MIN_MISSES_PER_PAIR 1000.0
 
@@ -610,8 +609,9 @@ typedef struct {
     int         cost_shown;    /* its effective-cost line (value or inconclusive) was printed */
 } PairInfo;
 
-static PairInfo pair_info[MAX_PAIRS];
+static PairInfo *pair_info = NULL;
 static int      pair_count = 0;
+static int      pair_cap = 0;
 static int      current_test = 0;
 
 static void begin_test(int n)
@@ -657,9 +657,18 @@ static void log_trial(int variant, int pair, int trial, const char *call, const 
     trial_log_len++;
 }
 
+/* Registers a pair before its first trial; the table grows there, outside
+ * any timed window. */
 static int new_pair(int a, int b)
 {
-    if (pair_count >= MAX_PAIRS) log_full("pair table");
+    if (pair_count == pair_cap) {
+        if (pair_cap > INT_MAX / 4) log_full("pair table");
+        const int cap = pair_cap ? 2 * pair_cap : 256;
+        PairInfo *grown = realloc(pair_info, (size_t)cap * sizeof *grown);
+        if (!grown) { perror("realloc"); exit(1); }
+        pair_info = grown;
+        pair_cap = cap;
+    }
     PairInfo *p = &pair_info[pair_count];
     p->test = current_test;
     p->a = a;
@@ -673,7 +682,7 @@ static int new_pair(int a, int b)
  * registered by emit_rows(), its input, registered by log_input() at setup,
  * and its test-specific parameters (log_param()).  One entry per (test,
  * variant); the table grows outside measurements. */
-#define MAX_PARAMS 16
+#define MAX_PARAMS 20
 
 typedef struct {
     int         test;
@@ -3659,15 +3668,26 @@ static void layout_unmap(LayoutMapping *m)
  *
  *  Layout tests (Tests 7 and 8): rows of generated layouts
  *
- *  Each row is one generated layout of N sites of one kind at spacing S and
- *  placement P, in sequential or permuted order, traversed T = budget / N
- *  times per call.  Every layout of a test is emitted, validated and mapped
- *  before its first measurement, so each has its own address.  Rows are
- *  measured in pairs, and a mapping failure skips its whole pair.
+ *  Each geometry is one generated layout of N sites of one kind at spacing
+ *  S and placement P, in sequential or permuted order, traversed T =
+ *  budget / N times per call.  It is emitted and validated once and mapped
+ *  R times (the profile's replicas): each row is one (geometry, replica),
+ *  with identical bytes at its own address.  Every mapping is made before
+ *  the first measurement, replica-major (every geometry's replica 0, then
+ *  every replica 1, ...).  Rows are measured in pairs of one replica, and
+ *  a mapping failure skips that replica's pair.
  *
  * ═══════════════════════════════════════════════════════════════════════════ */
 
 enum { LAYOUT_MEASURED = 0, LAYOUT_SKIP_BACKEND = 1, LAYOUT_SKIP_MAP = 2, LAYOUT_SKIP_PROTECT = 3 };
+
+/* A geometry is flagged replica-dependent when its replicas' cycles per
+ * unit spread more than this (max / min) ... */
+#define REPLICA_SPREAD_LIMIT 1.25
+/* ... while every replica's trials agree within this fraction (max / min
+ * − 1); the thresholds of the 2026-11-05 evidence analysis. */
+#define REPLICA_RANGE_LIMIT  0.10
+#define LAYOUT_MAX_REPLICAS  4
 
 /* The emitter's architecture, and the backend layout_chain declares:
  * "none" when this build cannot execute generated code (every row skips). */
@@ -3686,13 +3706,17 @@ enum { LAYOUT_MEASURED = 0, LAYOUT_SKIP_BACKEND = 1, LAYOUT_SKIP_MAP = 2, LAYOUT
 #  define LAYOUT_BACKEND "none"
 #endif
 
-/* One row of a layout test: its layout and route, its emitted bytes and
- * mapping, and the variant id layout_number() gives it. */
+/* One row of a layout test: one replica of a geometry.  Its layout and
+ * route, its emitted bytes (shared by the geometry's replicas and owned by
+ * replica 0, like the route), its own mapping, and the variant id
+ * layout_number() gives it. */
 typedef struct {
     LayoutSpec    spec;
     u64           traversals;
     size_t       *order;   /* the route, or NULL for sequential order */
     const char   *kind;    /* the row's kind or order, for the curve */
+    int           replica;
+    int           mapping_order;  /* position in the mapping sequence */
     int           skip;
     int           variant;
     LayoutInfo    info;
@@ -3717,24 +3741,41 @@ typedef struct {
     char      (*ratio_console)[56];
 } LayoutText;
 
-/* Emits, validates and maps one row; an emission failure is an internal
- * error, because every grid layout is valid. */
-static void layout_prepare(LayoutRow *r, const size_t *sequential)
+/* Copies each of n geometries into `replicas` consecutive rows (row-major:
+ * geometry, then replica); returns the number of rows. */
+static int layout_replicate(const LayoutRow *geoms, int n, int replicas, LayoutRow *rows)
 {
-    if (!r->spec.arch) { r->skip = LAYOUT_SKIP_BACKEND; return; }
-    LayoutStatus status = layout_geometry(&r->spec, &r->info);
-    if (status == LAYOUT_OK) {
-        r->code = malloc(r->info.bytes);
-        if (!r->code) { perror("malloc"); exit(1); }
-        status = layout_emit(&r->spec, r->order ? r->order : sequential, r->code,
-                             r->info.bytes, &r->info);
-    }
-    if (status == LAYOUT_OK) status = layout_map(&r->spec, r->code, r->info.bytes, &r->map);
+    for (int g = 0; g < n; g++)
+        for (int r = 0; r < replicas; r++) {
+            rows[g * replicas + r] = geoms[g];
+            rows[g * replicas + r].replica = r;
+            rows[g * replicas + r].mapping_order = r * n + g;
+        }
+    return n * replicas;
+}
+
+/* Expands pairs of geometries (ga[k] → gb[k]) into pairs of rows of one
+ * replica: pair k * replicas + r is (ga[k], r) → (gb[k], r). */
+static int layout_replica_pairs(const int *ga, const int *gb, int pairs, int replicas,
+                                int *pa, int *pb)
+{
+    for (int k = 0; k < pairs; k++)
+        for (int r = 0; r < replicas; r++) {
+            pa[k * replicas + r] = ga[k] * replicas + r;
+            pb[k * replicas + r] = gb[k] * replicas + r;
+        }
+    return pairs * replicas;
+}
+
+/* A row's skip state after emitting or mapping it; any other failure is
+ * an internal error, because every grid layout is valid. */
+static int layout_skip_reason(const LayoutRow *r, LayoutStatus status)
+{
     switch (status) {
-    case LAYOUT_OK:             r->skip = LAYOUT_MEASURED;     break;
-    case LAYOUT_UNSUPPORTED:    r->skip = LAYOUT_SKIP_BACKEND; break;
-    case LAYOUT_MAP_FAILED:     r->skip = LAYOUT_SKIP_MAP;     break;
-    case LAYOUT_PROTECT_FAILED: r->skip = LAYOUT_SKIP_PROTECT; break;
+    case LAYOUT_OK:             return LAYOUT_MEASURED;
+    case LAYOUT_UNSUPPORTED:    return LAYOUT_SKIP_BACKEND;
+    case LAYOUT_MAP_FAILED:     return LAYOUT_SKIP_MAP;
+    case LAYOUT_PROTECT_FAILED: return LAYOUT_SKIP_PROTECT;
     default:
         fprintf(stderr, "Internal error: layout N=%zu S=%zu P=%zu %s: %s\n",
                 r->spec.nodes, r->spec.spacing, r->spec.placement, r->kind,
@@ -3743,18 +3784,49 @@ static void layout_prepare(LayoutRow *r, const size_t *sequential)
     }
 }
 
-/* Prepares every row; both rows of each pair (pa[k], pb[k]) are measured
- * or neither. */
-static void layout_prepare_all(LayoutRow *t, int n, const int *pa, const int *pb, int pairs)
+/* Emits and validates a geometry's code into its replica-0 row. */
+static LayoutStatus layout_emit_row(LayoutRow *r, const size_t *sequential)
 {
+    if (!r->spec.arch) return LAYOUT_UNSUPPORTED;
+    LayoutStatus status = layout_geometry(&r->spec, &r->info);
+    if (status != LAYOUT_OK) return status;
+    r->code = malloc(r->info.bytes);
+    if (!r->code) { perror("malloc"); exit(1); }
+    return layout_emit(&r->spec, r->order ? r->order : sequential, r->code, r->info.bytes,
+                       &r->info);
+}
+
+/* Prepares every row of n (geometries × replicas, row-major): emits each
+ * geometry once, then maps the rows replica-major, each mapping validated
+ * and made executable on its own.  Both rows of each pair (pa[k], pb[k])
+ * are measured or neither. */
+static void layout_prepare_all(LayoutRow *t, int n, int replicas,
+                               const int *pa, const int *pb, int pairs)
+{
+    const int geoms = n / replicas;
     size_t max_nodes = 1;
     for (int i = 0; i < n; i++)
         if (t[i].spec.nodes > max_nodes) max_nodes = t[i].spec.nodes;
     size_t *sequential = malloc(max_nodes * sizeof *sequential);
     if (!sequential) { perror("malloc"); exit(1); }
     for (size_t i = 0; i < max_nodes; i++) sequential[i] = i;
-    for (int i = 0; i < n; i++) layout_prepare(&t[i], sequential);
+    for (int g = 0; g < geoms; g++) {
+        LayoutRow *owner = &t[g * replicas];
+        const int skip = layout_skip_reason(owner, layout_emit_row(owner, sequential));
+        for (int r = 0; r < replicas; r++) {
+            LayoutRow *x = &t[g * replicas + r];
+            x->code = owner->code;
+            x->info = owner->info;
+            x->skip = skip;
+        }
+    }
     free(sequential);
+    for (int r = 0; r < replicas; r++)
+        for (int g = 0; g < geoms; g++) {
+            LayoutRow *x = &t[g * replicas + r];
+            if (x->skip != LAYOUT_MEASURED) continue;
+            x->skip = layout_skip_reason(x, layout_map(&x->spec, x->code, x->info.bytes, &x->map));
+        }
     for (int k = 0; k < pairs; k++) {
         LayoutRow *a = &t[pa[k]];
         LayoutRow *b = &t[pb[k]];
@@ -3771,15 +3843,18 @@ static void layout_release(LayoutRow *t, int n)
 {
     for (int i = 0; i < n; i++) {
         layout_unmap(&t[i].map);
-        free(t[i].code);
-        free(t[i].order);
+        if (t[i].replica == 0) {   /* the owner of the shared bytes and route */
+            free(t[i].code);
+            free(t[i].order);
+        }
         t[i].code = NULL;
         t[i].order = NULL;
     }
 }
 
-/* Measured rows get variant ids 0, 1, ... in grid order, skipped rows the
- * ids after them; returns how many rows are measured. */
+/* Measured rows get variant ids 0, 1, ... in row order (geometry, then
+ * replica), skipped rows the ids after them; returns how many rows are
+ * measured. */
 static int layout_number(LayoutRow *t, int n)
 {
     int next = 0;
@@ -3821,14 +3896,22 @@ static u64 layout_chain(const LayoutMapping *m, u64 traversals)
     return r;
 }
 
+/* A geometry's label, "N=… S=… P=… kind" (the curve's Variant column). */
+static void layout_label(char *buf, size_t n, const LayoutRow *r)
+{
+    snprintf(buf, n, "N=%4zu S=%2zu P=%2zu %s", r->spec.nodes, r->spec.spacing,
+             r->spec.placement, r->kind);
+}
+
 /* Gives each measured row its report row and Work (variants 0, 1, ... in
- * grid order) and every row its label. */
+ * row order) and every row its label, the geometry's with " r<replica>". */
 static void layout_assign(LayoutRow *t, int n, const LayoutText *x, ReportRow *rows, Work *works)
 {
     int next = 0;
     for (int i = 0; i < n; i++) {
-        snprintf(x->labels[i], sizeof x->labels[i], "N=%4zu S=%2zu P=%2zu %s",
-                 t[i].spec.nodes, t[i].spec.spacing, t[i].spec.placement, t[i].kind);
+        char geometry[32];
+        layout_label(geometry, sizeof geometry, &t[i]);
+        snprintf(x->labels[i], sizeof x->labels[i], "%s r%d", geometry, t[i].replica);
         if (t[i].skip != LAYOUT_MEASURED) continue;
         t[i].row = &rows[next];
         t[i].work = &works[next];
@@ -3851,44 +3934,123 @@ static int layout_measure_pair(const LayoutRow *a, const LayoutRow *b)
     return pair;
 }
 
-/* One curve cell: num / den with three decimals, or "–". */
-static void layout_cell(char *buf, size_t n, int has, u64 num, u64 den)
+/* The median of n values (the mean of the middle two for even n); sorts
+ * them. */
+static double median_of(double *v, int n)
 {
-    if (has && den) snprintf(buf, n, "%.3f", (double)num / (double)den);
-    else snprintf(buf, n, "–");
+    for (int i = 1; i < n; i++)
+        for (int j = i; j > 0 && v[j - 1] > v[j]; j--) {
+            const double tmp = v[j];
+            v[j] = v[j - 1];
+            v[j - 1] = tmp;
+        }
+    return n % 2 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
 }
 
-/* The curve table: per measured row, cycles per unit and units per cycle
- * of its median trial. */
-static void layout_curve(FILE *report, const LayoutRow *t, int n, const LayoutText *x)
+/* Whether every trial of one row read its cycles, and if so whether their
+ * spread (max / min − 1) is within REPLICA_RANGE_LIMIT; -1 when some trial
+ * lacks cycles. */
+static int layout_trials_agree(int variant)
+{
+    u64 lo = UINT64_MAX;
+    u64 hi = 0;
+    for (int i = 0; i < trial_log_len; i++) {
+        const TrialRecord *t = &trial_log[i];
+        if (t->test != current_test || t->variant != variant) continue;
+        if (!result_has(&t->r, CTR_CYCLES) || !t->r.counts[CTR_CYCLES]) return -1;
+        if (t->r.counts[CTR_CYCLES] < lo) lo = t->r.counts[CTR_CYCLES];
+        if (t->r.counts[CTR_CYCLES] > hi) hi = t->r.counts[CTR_CYCLES];
+    }
+    if (!hi) return -1;
+    return (double)hi / (double)lo - 1.0 <= REPLICA_RANGE_LIMIT;
+}
+
+/* One geometry's replica summary: its measured replicas, the median, min
+ * and max of their median trials' cycles per unit (over the replicas whose
+ * median trial read cycles), and the replica-dependence flag ("yes", "no",
+ * or "–" below three trials or without every trial's cycles). */
+typedef struct {
+    int    measured;
+    int    with_cycles;
+    double median, min, max;
+    const char *flag;
+} ReplicaSummary;
+
+static ReplicaSummary layout_replica_summary(const LayoutRow *rows, int replicas)
+{
+    ReplicaSummary s = { 0, 0, 0, 0, 0, "–" };
+    double v[LAYOUT_MAX_REPLICAS];
+    /* 1: every replica's trials agree; 0: some replica's do not; -1: no
+     * flag (fewer than three trials, or a trial without cycles). */
+    int state = trial_count() >= 3 ? 1 : -1;
+    for (int r = 0; r < replicas; r++) {
+        const LayoutRow *x = &rows[r];
+        if (x->skip != LAYOUT_MEASURED || !x->row) continue;
+        s.measured++;
+        const Result *res = &x->row->r;
+        if (result_has(res, CTR_CYCLES) && res->counts[CTR_CYCLES])
+            v[s.with_cycles++] = (double)res->counts[CTR_CYCLES] / (double)x->work->count;
+        if (state < 0) continue;
+        const int agree = layout_trials_agree(x->variant);
+        if (agree < 0) state = -1;
+        else if (!agree) state = 0;
+    }
+    if (!s.with_cycles) return s;
+    s.median = median_of(v, s.with_cycles);
+    s.min = v[0];
+    s.max = v[s.with_cycles - 1];
+    if (state >= 0) s.flag = state == 1 && s.max / s.min > REPLICA_SPREAD_LIMIT ? "yes" : "no";
+    return s;
+}
+
+/* The curve table: one row per geometry with measured replicas, its
+ * replica count and the median, min and max over replicas of cycles per
+ * unit (each replica's median trial), their spread (max / min), the
+ * replica-dependence flag, and units per cycle at the median. */
+static void layout_curve(FILE *report, const LayoutRow *t, int n, int replicas,
+                         const LayoutText *x)
 {
     char per[32];
     char rate[32];
     snprintf(per, sizeof per, "Cycles/%s", x->unit);
     snprintf(rate, sizeof rate, "%s/cycle", x->unit_title);
-    printf("\n  %.*s:\n  %-30s %-10s %5s %3s %3s %10s %12s %12s\n",
+    printf("\n  %.*s:\n  %-28s %-10s %5s %3s %3s %10s %3s %12s %9s %9s %7s %4s %12s\n",
            (int)strlen(x->curve) - 5, x->curve + 2, "Variant", x->kind_column, "N", "S", "P",
-           "Code bytes", per, rate);
+           "Code bytes", "R", per, "Min", "Max", "Spread", "Dep.", rate);
     if (report)
-        fprintf(report, "%s\n\n| Variant | %s | N | S | P | Code bytes | %s | %s |\n"
-                        "|---|---|---:|---:|---:|---:|---:|---:|\n",
+        fprintf(report, "%s\n\n| Variant | %s | N | S | P | Code bytes | Replicas | %s | Min | Max "
+                        "| Spread | Replica-dependent | %s |\n"
+                        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|\n",
                 x->curve, x->kind_column, per, rate);
-    for (int i = 0; i < n; i++) {
-        const LayoutRow *r = &t[i];
-        if (r->skip != LAYOUT_MEASURED || !r->row) continue;
-        const ReportRow *row = r->row;
-        const int has = result_has(&row->r, CTR_CYCLES);
-        const u64 cycles = row->r.counts[CTR_CYCLES];
-        const u64 units = row->work->count;
-        layout_cell(per, sizeof per, has, cycles, units);
-        layout_cell(rate, sizeof rate, has, units, cycles);
-        printf("  %-30s %-10s %5zu %3zu %3zu %10zu %12s %12s\n", row->label, r->kind,
-               r->spec.nodes, r->spec.spacing, r->spec.placement, r->info.bytes, per, rate);
+    for (int g = 0; g + replicas <= n; g += replicas) {
+        const LayoutRow *r = &t[g];
+        const ReplicaSummary s = layout_replica_summary(r, replicas);
+        if (!s.measured) continue;
+        char label[32];
+        char med[32], lo[32], hi[32], spread[32], units[32];
+        layout_label(label, sizeof label, r);
+        if (s.with_cycles) {
+            snprintf(med, sizeof med, "%.3f", s.median);
+            snprintf(lo, sizeof lo, "%.3f", s.min);
+            snprintf(hi, sizeof hi, "%.3f", s.max);
+            snprintf(spread, sizeof spread, "%.2f", s.max / s.min);
+            snprintf(units, sizeof units, "%.3f", 1.0 / s.median);
+        } else {
+            snprintf(med, sizeof med, "–");
+            snprintf(lo, sizeof lo, "–");
+            snprintf(hi, sizeof hi, "–");
+            snprintf(spread, sizeof spread, "–");
+            snprintf(units, sizeof units, "–");
+        }
+        printf("  %-28s %-10s %5zu %3zu %3zu %10zu %3d %12s %9s %9s %7s %4s %12s\n", label, r->kind,
+               r->spec.nodes, r->spec.spacing, r->spec.placement, r->info.bytes, s.measured,
+               med, lo, hi, spread, s.flag, units);
         if (report) {
             fputs("| ", report);
-            fputs_collapsed(report, row->label);
-            fprintf(report, " | %s | %zu | %zu | %zu | %zu | %s | %s |\n", r->kind,
-                    r->spec.nodes, r->spec.spacing, r->spec.placement, r->info.bytes, per, rate);
+            fputs_collapsed(report, label);
+            fprintf(report, " | %s | %zu | %zu | %zu | %zu | %d | %s | %s | %s | %s | %s | %s |\n",
+                    r->kind, r->spec.nodes, r->spec.spacing, r->spec.placement, r->info.bytes,
+                    s.measured, med, lo, hi, spread, s.flag, units);
         }
     }
     if (report) fputc('\n', report);
@@ -3926,11 +4088,13 @@ static void layout_emit_skipped(FILE *report, const LayoutRow *t, int n, const L
     }
 }
 
-/* A prepared layout test: its rows, its pairs (pa[k] → pb[k]), how it
- * logs a row's parameters, and its notes. */
+/* A prepared layout test: its rows (geometries × replicas, row-major), its
+ * pairs (pa[k] → pb[k]; pair k * replicas + r is geometry pair k at
+ * replica r), how it logs a row's parameters, and its notes. */
 typedef struct {
     LayoutRow         *t;
     int                n;
+    int                replicas;
     const int         *pa;
     const int         *pb;
     int                pairs;
@@ -3939,20 +4103,64 @@ typedef struct {
     int                n_notes;
 } LayoutTest;
 
+/* Measures every pair: replica by replica, the geometry pairs in grid order
+ * for even replicas and in reverse for odd ones, so every geometry averages
+ * early and late positions.  pair_ids[k] is pair k's id, or -1 if skipped. */
+static void layout_measure_all(const LayoutTest *lt, int *pair_ids)
+{
+    const int replicas = lt->replicas;
+    const int geom_pairs = lt->pairs / replicas;
+    for (int k = 0; k < lt->pairs; k++) pair_ids[k] = -1;
+    for (int r = 0; r < replicas; r++)
+        for (int j = 0; j < geom_pairs; j++) {
+            const int g = r % 2 ? geom_pairs - 1 - j : j;
+            const int k = g * replicas + r;
+            if (lt->t[lt->pa[k]].skip == LAYOUT_MEASURED)
+                pair_ids[k] = layout_measure_pair(&lt->t[lt->pa[k]], &lt->t[lt->pb[k]]);
+        }
+}
+
+/* One geometry pair's ratio line: the median over its measured replicas of
+ * each replica pair's summed-time ratio, with their range.  Every replica
+ * pair gets the line's label. */
+static void layout_emit_ratio(FILE *report, const LayoutTest *lt, const LayoutText *x,
+                              const int *pair_ids, int g)
+{
+    const int replicas = lt->replicas;
+    double v[LAYOUT_MAX_REPLICAS];
+    int n = 0;
+    for (int r = 0; r < replicas; r++) {
+        const int id = pair_ids[g * replicas + r];
+        if (id < 0) continue;
+        const PairStats s = pair_stats(id);
+        v[n++] = s.ms_b / s.ms_a;
+        pair_info[id].ratio_label = x->ratio_md[g];
+    }
+    if (!n) return;
+    const LayoutRow *a = &lt->t[lt->pa[g * replicas]];
+    const LayoutRow *b = &lt->t[lt->pb[g * replicas]];
+    snprintf(x->ratio_md[g], sizeof x->ratio_md[g], "N=%zu S=%zu P=%zu: %s vs %s",
+             a->spec.nodes, a->spec.spacing, a->spec.placement, b->kind, a->kind);
+    const double med = median_of(v, n);
+    char tail[64];
+    if (n == 1) snprintf(tail, sizeof tail, " (1 replica)");
+    else snprintf(tail, sizeof tail, " (median of %d replicas, %.2f–%.2f×)", n, v[0], v[n - 1]);
+    printf("  %.47s: %.2f×%s\n", x->ratio_md[g], med, tail);
+    if (report) fprintf(report, "**%s:** %.2f×%s\n\n", x->ratio_md[g], med, tail);
+}
+
 /* Runs a prepared layout test: measures every pair, logs parameters,
- * emits the rows, skips, ratios ("N=… S=… P=…: b vs a"), curve and notes,
- * and releases the layouts. */
+ * emits the rows, skips, ratio summaries ("N=… S=… P=…: b vs a"), curve
+ * and notes, and releases the layouts. */
 static void layout_run(FILE *report, const LayoutTest *lt, const LayoutText *x)
 {
     LayoutRow *t = lt->t;
     const int n = lt->n;
-    const int *pa = lt->pa;
-    const int *pb = lt->pb;
     const int pairs = lt->pairs;
     void (*params)(const LayoutRow *) = lt->params;
     const int measured = layout_number(t, n);
-    /* One entry per grid row (n >= measured), so the counter in
-     * layout_assign() stays in range; a grid has at least one row. */
+    /* One entry per row (n >= measured), so the counter in layout_assign()
+     * stays in range; a grid has at least one row. */
     const size_t slots = n > 0 ? (size_t)n : 1;
     ReportRow *rows = calloc(slots, sizeof *rows);
     Work *works = calloc(slots, sizeof *works);
@@ -3963,22 +4171,13 @@ static void layout_run(FILE *report, const LayoutTest *lt, const LayoutText *x)
      * the prepared layouts, before the first timed call. */
     for (int i = 0; i < n; i++)
         if (t[i].skip == LAYOUT_MEASURED) params(&t[i]);
-    for (int k = 0; k < pairs; k++)
-        pair_ids[k] = t[pa[k]].skip == LAYOUT_MEASURED ? layout_measure_pair(&t[pa[k]], &t[pb[k]]) : -1;
+    layout_measure_all(lt, pair_ids);
     if (measured) emit_rows(report, x->title, x->desc, rows, measured, &works[0]);
     else if (report) fprintf(report, "### %s\n\n%s\n\n", x->title, x->desc);
     layout_emit_skipped(report, t, n, x, params);
     printf("\n");
-    for (int k = 0; k < pairs; k++) {
-        if (pair_ids[k] < 0) continue;
-        const LayoutRow *a = &t[pa[k]];
-        const LayoutRow *b = &t[pb[k]];
-        snprintf(x->ratio_md[k], sizeof x->ratio_md[k], "N=%zu S=%zu P=%zu: %s vs %s",
-                 a->spec.nodes, a->spec.spacing, a->spec.placement, b->kind, a->kind);
-        snprintf(x->ratio_console[k], sizeof x->ratio_console[k], "  %.47s: ", x->ratio_md[k]);
-        emit_pair_ratio(report, x->ratio_console[k], x->ratio_md[k], pair_ids[k], "");
-    }
-    if (measured) layout_curve(report, t, n, x);
+    for (int g = 0; g < pairs / lt->replicas; g++) layout_emit_ratio(report, lt, x, pair_ids, g);
+    if (measured) layout_curve(report, t, n, lt->replicas, x);
     layout_notes(report, lt->notes, lt->n_notes);
     layout_release(t, n);
     free(rows);
@@ -4000,8 +4199,9 @@ static void layout_run(FILE *report, const LayoutTest *lt, const LayoutText *x)
 
 #define T7_TITLE "Test 7 — Branch Throughput"
 #define T7_DESC  "N generated sites of one kind (jump, conditional taken, conditional not taken, nop fill) at spacing S and placement P; work is site executions."
-#define T7_KINDS    4
-#define T7_MAX_ROWS 320
+#define T7_KINDS     4
+#define T7_MAX_GEOMS 320
+#define T7_MAX_ROWS  (T7_MAX_GEOMS * LAYOUT_MAX_REPLICAS)
 
 static const char *const t7_kind_names[T7_KINDS] = { "jump", "taken", "not-taken", "fill" };
 
@@ -4022,13 +4222,14 @@ typedef struct {
     const unsigned *p;
     int             np;
     u64             budget;   /* site executions per call */
+    int             replicas; /* mappings per geometry */
 } T7Profile;
 
 #define T7_LIST(a) a, T5_LEN(a)
 static const T7Profile t7_profiles[] = {
-    { T7_LIST(t7_n_quick), T7_LIST(t7_s_quick), T7_LIST(t7_p_quick), 1ULL << 18 },
-    { T7_LIST(t7_n_std),   T7_LIST(t7_s_all),   T7_LIST(t7_p_std),   1ULL << 24 },
-    { T7_LIST(t7_n_res),   T7_LIST(t7_s_all),   T7_LIST(t7_p_res),   1ULL << 24 },
+    { T7_LIST(t7_n_quick), T7_LIST(t7_s_quick), T7_LIST(t7_p_quick), 1ULL << 18, 2 },
+    { T7_LIST(t7_n_std),   T7_LIST(t7_s_all),   T7_LIST(t7_p_std),   1ULL << 24, 4 },
+    { T7_LIST(t7_n_res),   T7_LIST(t7_s_all),   T7_LIST(t7_p_res),   1ULL << 24, 4 },
 };
 
 static int t7_count(const T7Profile *p)
@@ -4118,6 +4319,8 @@ static void t7_params(const LayoutRow *r)
     log_param(v, "spacing", s->spacing);
     log_param(v, "placement", s->placement);
     log_param(v, "traversals", r->traversals);
+    log_param(v, "replica", (u64)r->replica);
+    log_param(v, "mapping_order", (u64)r->mapping_order);
     if (r->code) {
         const size_t len = layout_site_length(s->arch, s->kind);
         const int executes = s->kind == LAYOUT_NOT_TAKEN || s->kind == LAYOUT_FILL;
@@ -4136,8 +4339,8 @@ static void t7_params(const LayoutRow *r)
 }
 
 static char t7_labels[T7_MAX_ROWS][40];
-static char t7_ratio_md[T7_MAX_ROWS / 2][48];
-static char t7_ratio_console[T7_MAX_ROWS / 2][56];
+static char t7_ratio_md[T7_MAX_GEOMS / 2][48];
+static char t7_ratio_console[T7_MAX_GEOMS / 2][56];
 
 static void run_test7(FILE *report)
 {
@@ -4159,21 +4362,27 @@ static void run_test7(FILE *report)
     };
     seed_test(7);   /* no random input; kept for the convention */
     const T7Profile *p = &t7_profiles[profile];
+    LayoutRow *geoms = calloc(T7_MAX_GEOMS, sizeof *geoms);
     LayoutRow *t = calloc(T7_MAX_ROWS, sizeof *t);
-    int pa[T7_MAX_ROWS / 2] = { 0 };
-    int pb[T7_MAX_ROWS / 2] = { 0 };
-    if (!t) { perror("calloc"); exit(1); }
-    const int n = t7_rows(p, t);
-    const int pairs = t7_pairs(n, pa, pb);
-    layout_prepare_all(t, n, pa, pb, pairs);
+    int *pairs_of = calloc(2 * (T7_MAX_ROWS / 2 + T7_MAX_GEOMS / 2), sizeof *pairs_of);
+    if (!geoms || !t || !pairs_of) { perror("calloc"); exit(1); }
+    int *ga = pairs_of, *gb = ga + T7_MAX_GEOMS / 2;
+    int *pa = gb + T7_MAX_GEOMS / 2, *pb = pa + T7_MAX_ROWS / 2;
+    const int g = t7_rows(p, geoms);
+    const int n = layout_replicate(geoms, g, p->replicas, t);
+    const int pairs = layout_replica_pairs(ga, gb, t7_pairs(g, ga, gb), p->replicas, pa, pb);
+    layout_prepare_all(t, n, p->replicas, pa, pb, pairs);
     int measured = 0;
     for (int i = 0; i < n; i++) measured += t[i].skip == LAYOUT_MEASURED;
-    printf("TEST 7 — Branch Throughput  (%s profile: %d rows, %d measured, %" PRIu64
-           " site executions per row)\n", profile_names[profile], n, measured, p->budget);
+    printf("TEST 7 — Branch Throughput  (%s profile: %d rows, %d layouts × %d replicas, %d measured, %"
+           PRIu64 " site executions per row)\n", profile_names[profile], n, g, p->replicas, measured,
+           p->budget);
     printf("  %s\n\n", T7_DESC);
-    const LayoutTest lt = { t, n, pa, pb, pairs, t7_params, notes, T5_LEN(notes) };
+    const LayoutTest lt = { t, n, p->replicas, pa, pb, pairs, t7_params, notes, T5_LEN(notes) };
     layout_run(report, &lt, &text);
+    free(geoms);
     free(t);
+    free(pairs_of);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -4190,7 +4399,8 @@ static void run_test7(FILE *report)
 
 #define T8_TITLE "Test 8 — Taken-Branch Working Set"
 #define T8_DESC  "N generated direct jumps at spacing S in sequential or seeded permuted order (one visit per site per traversal); work is jump executions."
-#define T8_MAX_ROWS 96
+#define T8_MAX_GEOMS 96
+#define T8_MAX_ROWS  (T8_MAX_GEOMS * LAYOUT_MAX_REPLICAS)
 
 static const char *const t8_order_names[2] = { "sequential", "permuted" };
 
@@ -4202,9 +4412,9 @@ static const unsigned t8_s_quick[] = { 8, 64 };
 static const unsigned t8_s_std[]   = { 8, 16, 64 };
 
 static const T7Profile t8_profiles[] = {
-    { T7_LIST(t8_n_quick), T7_LIST(t8_s_quick), T7_LIST(t7_p_quick), 1ULL << 18 },
-    { T7_LIST(t8_n_std),   T7_LIST(t8_s_std),   T7_LIST(t7_p_quick), 1ULL << 24 },
-    { T7_LIST(t8_n_res),   T7_LIST(t7_s_all),   T7_LIST(t7_p_quick), 1ULL << 24 },
+    { T7_LIST(t8_n_quick), T7_LIST(t8_s_quick), T7_LIST(t7_p_quick), 1ULL << 18, 2 },
+    { T7_LIST(t8_n_std),   T7_LIST(t8_s_std),   T7_LIST(t7_p_quick), 1ULL << 24, 4 },
+    { T7_LIST(t8_n_res),   T7_LIST(t7_s_all),   T7_LIST(t7_p_quick), 1ULL << 24, 4 },
 };
 #undef T7_LIST
 
@@ -4277,6 +4487,8 @@ static void t8_params(const LayoutRow *r)
     log_param(v, "spacing", r->spec.spacing);
     log_param(v, "order", r->order != NULL);
     log_param(v, "traversals", r->traversals);
+    log_param(v, "replica", (u64)r->replica);
+    log_param(v, "mapping_order", (u64)r->mapping_order);
     if (r->code) {
         u64 distance = 0;
         u64 pages = 0;
@@ -4296,8 +4508,8 @@ static void t8_params(const LayoutRow *r)
 }
 
 static char t8_labels[T8_MAX_ROWS][40];
-static char t8_ratio_md[T8_MAX_ROWS / 2][48];
-static char t8_ratio_console[T8_MAX_ROWS / 2][56];
+static char t8_ratio_md[T8_MAX_GEOMS / 2][48];
+static char t8_ratio_console[T8_MAX_GEOMS / 2][56];
 
 static void run_test8(FILE *report)
 {
@@ -4317,24 +4529,31 @@ static void run_test8(FILE *report)
     };
     seed_test(8);
     const T7Profile *p = &t8_profiles[profile];
+    LayoutRow *geoms = calloc(T8_MAX_GEOMS, sizeof *geoms);
     LayoutRow *t = calloc(T8_MAX_ROWS, sizeof *t);
+    int ga[T8_MAX_GEOMS / 2] = { 0 };
+    int gb[T8_MAX_GEOMS / 2] = { 0 };
     int pa[T8_MAX_ROWS / 2] = { 0 };
     int pb[T8_MAX_ROWS / 2] = { 0 };
-    if (!t) { perror("calloc"); exit(1); }
-    const int n = t8_rows(p, t, 1);
-    int pairs = 0;
-    for (int g = 0; g + 1 < n; g += 2) {
-        pa[pairs] = g;
-        pb[pairs++] = g + 1;
+    if (!geoms || !t) { perror("calloc"); exit(1); }
+    const int g = t8_rows(p, geoms, 1);
+    int geom_pairs = 0;
+    for (int k = 0; k + 1 < g; k += 2) {
+        ga[geom_pairs] = k;
+        gb[geom_pairs++] = k + 1;
     }
-    layout_prepare_all(t, n, pa, pb, pairs);
+    const int n = layout_replicate(geoms, g, p->replicas, t);
+    const int pairs = layout_replica_pairs(ga, gb, geom_pairs, p->replicas, pa, pb);
+    layout_prepare_all(t, n, p->replicas, pa, pb, pairs);
     int measured = 0;
     for (int i = 0; i < n; i++) measured += t[i].skip == LAYOUT_MEASURED;
-    printf("TEST 8 — Taken-Branch Working Set  (%s profile: %d rows, %d measured, %" PRIu64
-           " jump executions per row)\n", profile_names[profile], n, measured, p->budget);
+    printf("TEST 8 — Taken-Branch Working Set  (%s profile: %d rows, %d layouts × %d replicas, %d "
+           "measured, %" PRIu64 " jump executions per row)\n", profile_names[profile], n, g,
+           p->replicas, measured, p->budget);
     printf("  %s\n\n", T8_DESC);
-    const LayoutTest lt = { t, n, pa, pb, pairs, t8_params, notes, T5_LEN(notes) };
+    const LayoutTest lt = { t, n, p->replicas, pa, pb, pairs, t8_params, notes, T5_LEN(notes) };
     layout_run(report, &lt, &text);
+    free(geoms);
     free(t);
 }
 
@@ -4354,8 +4573,8 @@ static const TestDesc test_descs[] = {
     { "branch-vs-branchless", 1, "Test 4 — Branch vs. Branchless" },
     { "pattern-matrix",       1, "Test 5 — Pattern Learnability Matrix" },
     { "loop-exits",           1, "Test 6 — Loop Exits"            },
-    { "branch-throughput",    1, "Test 7 — Branch Throughput"     },
-    { "taken-working-set",    1, "Test 8 — Taken-Branch Working Set" },
+    { "branch-throughput",    2, "Test 7 — Branch Throughput"     },
+    { "taken-working-set",    2, "Test 8 — Taken-Branch Working Set" },
 };
 CHECK_LEN(test_descs_len_check, test_descs, NUM_TESTS);
 
@@ -4382,10 +4601,10 @@ static int test_streams(int n)
         T6Row rows[T6_MAX_ROWS];
         return t6_rows(rows);
     }
-    if (n == 7)   /* every row is one pair member, one stream */
-        return t7_count(&t7_profiles[profile]);
+    if (n == 7)   /* every row (geometry × replica) is one pair member, one stream */
+        return t7_count(&t7_profiles[profile]) * t7_profiles[profile].replicas;
     if (n == 8)
-        return t8_count(&t8_profiles[profile]);
+        return t8_count(&t8_profiles[profile]) * t8_profiles[profile].replicas;
     return streams[n - 1];
 }
 
@@ -4687,7 +4906,9 @@ static void write_meta(FILE *f)
             strstr(BUILD_FLAGS, "mbranches-within-32B-boundaries") ? "jcc-32B" : "undeclared",
             base_seed);
     fputs(",\"site_stats_version\":1,\"prng\":\"xorshift64-13-7-17/splitmix64-v1\","
-          "\"profile_revision\":3", f);
+          "\"profile_revision\":4", f);
+    fprintf(f, ",\"replica_spread_limit\":%.2f,\"replica_range_limit\":%.2f",
+            REPLICA_SPREAD_LIMIT, REPLICA_RANGE_LIMIT);
     fprintf(f, ",\"t5_min_execs\":%" PRIu64 ",\"t5_point_budget\":%" PRIu64,
             t5_profiles[profile].min_execs, t5_profiles[profile].budget);
     write_tests_meta(f);
