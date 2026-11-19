@@ -3,7 +3,7 @@
 kernel disassembly and the analysis of a same-session placement A/B.
 
 Usage:
-  placement_ab.py signature MANIFEST     line offsets (link address % 64) of
+  placement_ab.py signature MANIFEST     offsets (link address % GRANULE) of
                                          every kernel and leaf in the manifest
   placement_ab.py summary MANIFEST       the same for the main kernels only
   placement_ab.py kernels BINARY         kernel instructions without
@@ -25,6 +25,13 @@ as the same placement for it; a metric whose kernels are not in the manifest
 any run (an unresolved effective cost, a representative trial without cycles)
 is "incomplete" and gets no verdict. Standard library only; OBJDUMP selects a
 cross objdump.
+
+GRANULE is 64 (line offsets, the default) or 4096 (page offsets): signature
+and summary take it from the PLACEMENT_GRANULE environment variable, analyze
+from DIRECTORY/granule.txt, which placement-ab.sh writes. With 4096 the pads
+are multiples of 64, so every build keeps pad 0's line offsets and only the
+absolute address (the offset within a 4 KiB page) changes; the verdict for a
+fully separated metric is then "page offset".
 """
 import collections
 import json
@@ -46,18 +53,33 @@ CALLEES = {'dispatch_indexed': re.compile(r'leaf_\d+')}
 # Smallest change between two placements' midpoints that counts, even when
 # their ranges are disjoint; the 2026-11-05 placement effects were 9-33%.
 MIN_CHANGE = 0.02
+GRANULES = {64: 'line', 4096: 'page'}
 
 
-def signature(manifest):
-    return ' '.join(f"{s['name']}={s['link_address'] % 64}"
+def granule_from(value, where):
+    try:
+        granule = int(value)
+    except ValueError:
+        granule = 0
+    if granule not in GRANULES:
+        raise SystemExit(f'{where}: granule must be 64 or 4096, not {value!r}')
+    return granule
+
+
+def env_granule():
+    return granule_from(os.environ.get('PLACEMENT_GRANULE', '64'), 'PLACEMENT_GRANULE')
+
+
+def signature(manifest, granule=64):
+    return ' '.join(f"{s['name']}={s['link_address'] % granule}"
                     for s in sorted(manifest['symbols'], key=lambda s: s['name']))
 
 
-def kernel_offsets(manifest):
-    """Line offsets per kernel: its own symbols plus its callees'."""
+def kernel_offsets(manifest, granule=64):
+    """Offsets per kernel: its own symbols plus its callees'."""
     by_kernel = collections.defaultdict(list)
     for s in manifest['symbols']:
-        by_kernel[s['kernel']].append((s['name'], s['link_address'] % 64))
+        by_kernel[s['kernel']].append((s['name'], s['link_address'] % granule))
     offsets = {}
     for kernel, own in by_kernel.items():
         callees = CALLEES.get(kernel)
@@ -67,9 +89,9 @@ def kernel_offsets(manifest):
     return offsets
 
 
-def summary_line(manifest):
+def summary_line(manifest, granule=64):
     symbols = {s['kernel']: s['link_address'] for s in manifest['symbols']}
-    return ' '.join(f'{k}={symbols[k] % 64}' for k in KERNELS if k in symbols)
+    return ' '.join(f'{k}={symbols[k] % granule}' for k in KERNELS if k in symbols)
 
 
 def kernels(binary):
@@ -185,6 +207,10 @@ def chance_separation(rounds):
 
 def analyze(directory):
     directory = Path(directory)
+    granule_file = directory / 'granule.txt'
+    granule = (granule_from(granule_file.read_text().strip(), granule_file)
+               if granule_file.exists() else 64)
+    unit = GRANULES[granule]
     placements = {}  # pad -> signature (every symbol)
     offsets_by_pad = {}  # pad -> kernel -> line offsets of it and its callees
     measured = {}  # metric -> kernels it measures
@@ -200,12 +226,12 @@ def analyze(directory):
         round_, pad = int(match.group(1)), int(match.group(2))
         runs_by_pad[pad].add(round_)
         manifest = json.loads(path.with_suffix('.code.json').read_text())
-        placements.setdefault(pad, signature(manifest))
-        offsets_text.setdefault(pad, summary_line(manifest))
-        offsets_by_pad.setdefault(pad, kernel_offsets(manifest))
+        placements.setdefault(pad, signature(manifest, granule))
+        offsets_text.setdefault(pad, summary_line(manifest, granule))
+        offsets_by_pad.setdefault(pad, kernel_offsets(manifest, granule))
         shifts.setdefault(pad, next(s['link_address'] for s in manifest['symbols']
                                     if s['kernel'] == 'sum_threshold'))
-        if placements[pad] != signature(manifest):
+        if placements[pad] != signature(manifest, granule):
             raise SystemExit(f'{path.name}: placement differs from other runs of pad {pad}')
         meta, metrics, run_measured = load_run(path)
         if not meta.get('results_ok'):
@@ -246,7 +272,7 @@ def analyze(directory):
         if any(key[a] == key[b] for a, b in separated):
             verdict = 'same-offset pair separated'
         elif separated and len(separated) == len(moved):
-            verdict = 'line offset'
+            verdict = f'{unit} offset'
         elif separated:
             verdict = 'partial'
         else:
@@ -265,7 +291,7 @@ def analyze(directory):
              for m in metas}
     if len(flags) != 1:
         raise SystemExit(f'{directory}: the runs record different build flags')
-    summary = dict(host=metas[0].get('cpu'), compiler=metas[0].get('compiler'),
+    summary = dict(granule=granule, host=metas[0].get('cpu'), compiler=metas[0].get('compiler'),
                    commit=metas[0].get('commit'), build_flags=flags.pop(),
                    rounds=len(rounds), runs=len(metas),
                    placements={str(p): offsets_text[p] for p in pads},
@@ -279,25 +305,25 @@ def analyze(directory):
     print(f"{summary['runs']} runs, {summary['rounds']} rounds, compiler {summary['compiler']}, "
           f"commit {summary['commit']}.\n")
     print(f"Build flags (besides the pad header): `{summary['build_flags']}`.\n")
-    print('| Pad (bytes) | Shift (bytes) | Kernel line offsets (link address % 64) |\n'
+    print(f'| Pad (bytes) | Shift (bytes) | Kernel {unit} offsets (link address % {granule}) |\n'
           '| ---: | ---: | --- |')
     for pad in pads:
         print(f"| {pad} | {summary['shift_bytes'][str(pad)]} | {offsets_text[pad]} |")
     for pad in pads:
         same = [p for p in pads if p > pad and placements[p] == placements[pad]]
         if same and all(placements[q] != placements[pad] for q in pads if q < pad):
-            print(f'\nPad {pad} and pad(s) {", ".join(map(str, same))} share line offsets at '
+            print(f'\nPad {pad} and pad(s) {", ".join(map(str, same))} share {unit} offsets at '
                   'other absolute addresses (controls).')
-    order = {'line offset': 0, 'partial': 1, 'same-offset pair separated': 2}
+    order = {f'{unit} offset': 0, 'partial': 1, 'same-offset pair separated': 2}
     shown = sorted((r for r in rows if r['verdict'] != 'none'),
                    key=lambda r: (order[r['verdict']], -r['between_fraction']))
     print('\nMetrics with a separated pair of placements (ranges over the rounds disjoint, '
           f'midpoints at least {100 * MIN_CHANGE:.0f}% apart). '
           'Offsets are those of the kernels the metric measures (Test 3: the caller and its '
           'leaves); "Groups" lists the pads that share them. '
-          '"line offset": every pair with different offsets separated and no pair with equal '
+          f'"{unit} offset": every pair with different offsets separated and no pair with equal '
           'offsets; "partial": only some pairs with different offsets; "same-offset pair '
-          'separated": absolute address beyond the line offset, or drift.\n')
+          f'separated": absolute address beyond the {unit} offset, or drift.\n')
     header = ' | '.join(f'pad {p}' for p in pads)
     print(f'| Metric | {header} | Groups | Separated pairs | Verdict | Between | Within |\n| --- |'
           + ' ---: |' * len(pads) + ' --- | --- | --- | ---: | ---: |')
@@ -312,7 +338,7 @@ def analyze(directory):
     if not shown:
         print('| (none) |' + ' |' * (len(pads) + 5))
     counts = collections.Counter(r['verdict'] for r in rows)
-    print(f"\nOf {len(rows)} metrics: {counts['line offset']} line offset, {counts['partial']} "
+    print(f"\nOf {len(rows)} metrics: {counts[f'{unit} offset']} {unit} offset, {counts['partial']} "
           f"partial, {counts['same-offset pair separated']} same-offset pair separated, "
           f"{counts['none']} none; {len(incomplete)} incomplete (missing from some run, "
           'no verdict). Between: spread of the placement midpoints over the smallest; '
@@ -337,9 +363,11 @@ def main():
     if command == 'order':
         order(int(argument), int(sys.argv[3]))
     elif command == 'signature':
-        print(signature(json.loads(Path(argument).read_text())))
+        granule = env_granule()
+        print(signature(json.loads(Path(argument).read_text()), granule))
     elif command == 'summary':
-        print(summary_line(json.loads(Path(argument).read_text())))
+        granule = env_granule()
+        print(summary_line(json.loads(Path(argument).read_text()), granule))
     elif command == 'kernels':
         sys.stdout.write(kernels(argument))
     else:
