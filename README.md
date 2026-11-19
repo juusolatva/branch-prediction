@@ -455,7 +455,11 @@ timings can change, so revision 6 and 7 numbers are not comparable.
 the compiler's placement. Tests 7–8 layout replication, from the same
 [contract](docs/superpowers/plans/2026-11-18-stage4-layout-replication.md),
 will be revision 8. The export stays schema 2;
-`check_export.py` reads revisions 4–7.
+`check_export.py` reads revisions 4–7. The [aligned-build placement
+A/B](docs/placement-ab-2026-11-19/README.md) on the four machines found
+no placement effect left in Tests 1, 2, 4 and 6 (Test 3's kernels did
+not move), and records which old placement each machine's revision-7
+numbers correspond to.
 
 ### Revision 6 migration
 

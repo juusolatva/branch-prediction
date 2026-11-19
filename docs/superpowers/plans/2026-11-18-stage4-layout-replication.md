@@ -247,6 +247,12 @@ line offsets and 16-byte phases.
    pads no longer separate Tests 1, 2, 4 and 6. Test 3 is expected to
    still move. A placement A/B can also compare the aligned build with
    today's code to show which machines get faster or slower.
+   [Result](../../placement-ab-2026-11-19/README.md): passed. The first
+   `.p2align 6` absorbs every pad, so only `sum_threshold`'s entry moved
+   and Test 3 did not move either. Against the earlier A/Bs, the aligned
+   placement is the fast one for `count_decisions` on Zen 5 and Skylake
+   and the slow phase on the Pi, and the slow one for `sum_threshold` on
+   Skylake.
 
 ## Placement evidence
 
@@ -271,8 +277,10 @@ this contract:
 - [x] Fixed 64-byte loop alignment in the asm kernels and
   `sum_branchless`, its `check_kernels.sh` rule and negative fixture,
   `BENCH_REVISION` 7 (2026-11-19).
-- [ ] The aligned-build placement A/B on the four machines (accepted
-  before the rest ships).
+- [x] The aligned-build placement A/B on the four machines (accepted
+  before the rest ships): [2026-11-19](../../placement-ab-2026-11-19/README.md),
+  passed on licepad, seuranta and taistelu (palvelin inconclusive under
+  load).
 
 Revision 8:
 
