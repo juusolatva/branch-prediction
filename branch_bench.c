@@ -4427,11 +4427,14 @@ typedef struct {
 } KernelDesc;
 
 #define KERNEL(fn, rev, backend) #fn, rev, backend
+/* A kernel's revision by backend: the asm kernels' loops were aligned in
+ * benchmark revision 7, which left their C fallbacks unchanged. */
+#define ASM_REV(asm_rev, c_rev) (KERNEL_ASM ? (asm_rev) : (c_rev))
 static const KernelDesc kernel_descs[] = {
-    { KERNEL(sum_threshold, 3, KERNEL_BACKEND),   "elem",  1, 0, 2, ASM_TAKEN_WHEN, "1,4" },
+    { KERNEL(sum_threshold, ASM_REV(3, 2), KERNEL_BACKEND), "elem",  1, 0, 2, ASM_TAKEN_WHEN, "1,4" },
     { KERNEL(sum_branchless, 2, "c"),             "elem",  0, 0, 1, NULL,           "4"   },
-    { KERNEL(count_decisions, 3, KERNEL_BACKEND), "elem",  1, 0, 2, ASM_TAKEN_WHEN, "2"   },
-    { KERNEL(pattern_sites_1, 2, KERNEL_BACKEND), "branch", 1, 0, 2, ASM_TAKEN_WHEN, "5"  },
+    { KERNEL(count_decisions, ASM_REV(3, 2), KERNEL_BACKEND), "elem",  1, 0, 2, ASM_TAKEN_WHEN, "2"   },
+    { KERNEL(pattern_sites_1, ASM_REV(2, 1), KERNEL_BACKEND), "branch", 1, 0, 2, ASM_TAKEN_WHEN, "5"  },
 #if KERNEL_ASM
     { KERNEL(pattern_sites_4, 2, KERNEL_BACKEND),   "branch", 4,   0, 5,   ASM_TAKEN_WHEN, "5" },
     { KERNEL(pattern_sites_16, 2, KERNEL_BACKEND),  "branch", 16,  0, 17,  ASM_TAKEN_WHEN, "5" },
@@ -4440,13 +4443,14 @@ static const KernelDesc kernel_descs[] = {
     { KERNEL(pattern_sites_512, 2, KERNEL_BACKEND), "branch", 512, 0, 513, ASM_TAKEN_WHEN, "5" },
 #endif
     { KERNEL(dispatch_indexed, 1, "c"),           "call",  0, 1, 2, NULL,           "3"   },
-    { KERNEL(loop_exit, 2, KERNEL_BACKEND),       "iter",  0, 0, 1, NULL,           "6"   },
-    { KERNEL(loop_exit_body2, 2, KERNEL_BACKEND), "iter",  0, 0, 1, NULL,           "6"   },
+    { KERNEL(loop_exit, ASM_REV(2, 1), KERNEL_BACKEND), "iter",  0, 0, 1, NULL,           "6"   },
+    { KERNEL(loop_exit_body2, ASM_REV(2, 1), KERNEL_BACKEND), "iter",  0, 0, 1, NULL,           "6"   },
     /* Calls generated code (Tests 7 and 8); its sites are checked by the emitter's
      * validator and check_layout.py, not by check_kernels.sh. */
     { KERNEL(layout_chain, 1, LAYOUT_BACKEND),    "site",  -1, -1, -1, NULL,        "7,8" },
 };
 #undef KERNEL
+#undef ASM_REV
 
 /* Writes s as a JSON string, escaping quotes, backslashes and control
  * bytes; other bytes (UTF-8) pass through. */

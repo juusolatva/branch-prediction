@@ -452,10 +452,9 @@ single `mov`). `sum_branchless`, a C function, is aligned to 64 bytes as
 a whole. Instructions, inputs, grids and protocol are unchanged, but
 timings can change, so revision 6 and 7 numbers are not comparable.
 `dispatch_indexed` and its leaves (Test 3) and the C-kernel fallback keep
-the compiler's placement. Tests 7–8 layout replication, planned for
-revision 7 in its
+the compiler's placement. Tests 7–8 layout replication, from the same
 [contract](docs/superpowers/plans/2026-11-18-stage4-layout-replication.md),
-is not in this version yet. The export stays schema 2;
+will be revision 8. The export stays schema 2;
 `check_export.py` reads revisions 4–7.
 
 ### Revision 6 migration

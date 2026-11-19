@@ -1,12 +1,18 @@
 # Stage 4, fourth milestone: layout replication for Tests 7 and 8, fixed kernel loop alignment
 
-Status: **decided 2026-11-19, not implemented.** This contract covers the
-fourth Stage 4 checklist item in `PLAN.md`, layout replication, for the
-generated-code tests (Tests 7 and 8). For the static asm kernels of
-Tests 1–6, which cannot be moved at run time, revision 7 instead fixes the
-inner loops' alignment, so that placement stops changing between builds
-(see "Static kernels: fixed loop alignment"). The optional front-end PMU
-groups are not part of it.
+Status: **decided 2026-11-19.** This contract covers the fourth Stage 4
+checklist item in `PLAN.md`, layout replication, for the generated-code
+tests (Tests 7 and 8). For the static asm kernels of Tests 1–6, which
+cannot be moved at run time, it instead fixes the inner loops' alignment,
+so that placement stops changing between builds (see "Static kernels:
+fixed loop alignment"). The optional front-end PMU groups are not part of
+it.
+
+It ships in two benchmark revisions, so that every revision number names
+one measured protocol:
+
+- **Revision 7:** the fixed loop alignment (implemented 2026-11-19).
+- **Revision 8:** Tests 7–8 layout replication.
 
 ## Why
 
@@ -33,19 +39,24 @@ because the benchmark chooses its addresses at run time.
 - Tests 7 and 8 keep their ids (`branch-throughput`, `taken-working-set`)
   and go to test revision 2. They stay opt-in; the default selection is
   still Tests 1–4.
-- `BENCH_REVISION` 7, `profile_revision` 4. Tests 1–6 keep their inputs,
-  grids and protocol, and their kernels keep their instructions, but the
-  asm kernels' inner loops get a fixed alignment, so revision-6 and
-  revision-7 numbers of every test are not comparable. Revision-6 Test 7/8 rows are one
-  replica each and are not comparable with revision-7 rows. Comparing
-  them would compare one sample with a distribution.
+- `BENCH_REVISION` 7: Tests 1–8 keep their inputs, grids and protocol,
+  and their kernels keep their instructions, but the asm kernels' loops
+  get a fixed alignment, so revision-6 and revision-7 numbers of every
+  test are not comparable. `profile_revision` stays 3.
+- `BENCH_REVISION` 8, `profile_revision` 4: Tests 7–8 replication.
+  Revision-7 Test 7/8 rows are one replica each and are not comparable
+  with revision-8 rows; comparing them would compare one sample with a
+  distribution. Tests 1–6 are unchanged from revision 7, but kernel
+  addresses can move; with their loops aligned, only Test 3's placement
+  can change.
 - The export stays schema 2. Replication adds variants, pairs and
   parameters, not new record types. `MAX_PARAMS` grows from 16 to 20,
   because Test 7 already uses all 16. `pair_info[]` becomes growable like
   `trial_log[]` (research Test 7 needs 160 × R pairs against today's
   `MAX_PAIRS` 256).
-- `check_export.py` accepts revisions 4–7. A revision-6 export keeps its
-  current checks (R = 1, no replica parameter).
+- `check_export.py` accepts revisions 4–8 (7 since revision 7). Revision
+  6 and 7 exports keep their current checks (R = 1, no replica
+  parameter).
 
 ## Measurement contract
 
@@ -263,18 +274,20 @@ this contract:
 - [ ] The aligned-build placement A/B on the four machines (accepted
   before the rest ships).
 
+Revision 8:
+
 - [ ] Replica mapping (`layout_prepare_all()` maps R copies,
   replica-major), per-replica variants, pairs and parameters, alternating
   measurement order, growable `pair_info[]`, `MAX_PARAMS` 20.
 - [ ] Replica summary in the curve tables and the ratio lines (median and
   range over replicas), replica-dependence flag, thresholds in meta.
-- [ ] `check_export.py`: revision 7, replica grid and numbering, equal
+- [ ] `check_export.py`: revision 8, replica grid and numbering, equal
   static parameters and re-emitted bytes per replica, distinct entries
   with equal page offsets, mapping order, summaries and flags; negative
   fixtures in `check_export_test.py` and `smoke_test.sh` (a changed
   replica summary cell, a duplicated entry, a missing replica).
 - [ ] `perf_test.c` (replica grids, partial replica skips after injected
   `mmap`/`mprotect` failures, order), smoke/CI greps, README Profiles
-  table and revision-7 migration section, AGENTS.md, PLAN.md.
-- [ ] Hardware: a revision-7 `collect-evidence.sh` campaign on the four
+  table and revision-8 migration section, AGENTS.md, PLAN.md.
+- [ ] Hardware: a revision-8 `collect-evidence.sh` campaign on the four
   machines, compared with the 2026-11-05 slow-state rows.
