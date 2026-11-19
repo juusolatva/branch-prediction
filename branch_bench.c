@@ -101,7 +101,7 @@
 #define MAX_SIZE      (1UL << 30)  /* upper limit for --size                  */
 #define MAX_REPS      100000UL     /* upper limit for --reps                  */
 #define MAX_CPU       1023         /* highest CPU number for --cpu            */
-#define BENCH_REVISION 6           /* bumped whenever measurements change     */
+#define BENCH_REVISION 7           /* bumped whenever measurements change     */
 #define DEFAULT_SEED  0xdeadbeefcafe1234ULL  /* --seed default */
 
 /* Test 2: biases (each with its periodic word) and their common period */
@@ -1408,7 +1408,10 @@ static void emit_threshold_note(FILE *report, const char *note)
 /* Where KERNEL_ASM is set, the whole function body is one asm block: the
  * n == 0 / n_reps == 0 exits, the pass loop at 1: and the element loop at
  * 2: (a C guard would let Clang add setcc code around it).  The data
- * branch (jbe / b.ls) skips the add unless arr[i] > THRESHOLD. */
+ * branch (jbe / b.ls) skips the add unless arr[i] > THRESHOLD.  The
+ * element loop starts on a 64-byte boundary (.p2align 6, padding run once
+ * per pass), so other code cannot move it; every asm kernel does the same
+ * (check_kernels.sh). */
 __attribute__((noinline))
 static u64 sum_threshold(const u8 *arr, size_t n, unsigned n_reps)
 {
@@ -1425,6 +1428,7 @@ static u64 sum_threshold(const u8 *arr, size_t n, unsigned n_reps)
         "jz 4f\n"
         "1:\n\t"
         "mov %[arr], %[p]\n"
+        ".p2align 6\n"              /* inner loop on a 64-byte boundary */
         "2:\n\t"
         "movzbl (%[p]), %k[v]\n\t"
         "cmp $" BB_STR(THRESHOLD) ", %k[v]\n\t"
@@ -1446,6 +1450,7 @@ static u64 sum_threshold(const u8 *arr, size_t n, unsigned n_reps)
         "cbz %w[r], 4f\n"
         "1:\n\t"
         "mov %[p], %[arr]\n"
+        ".p2align 6\n"              /* inner loop on a 64-byte boundary */
         "2:\n\t"
         "ldrb %w[v], [%[p]], #1\n\t"
         "cmp %w[v], #" BB_STR(THRESHOLD) "\n\t"
@@ -1548,6 +1553,7 @@ static u64 count_decisions(const u8 *decisions, size_t n, unsigned n_reps)
         "jz 4f\n"
         "1:\n\t"
         "mov %[arr], %[p]\n"
+        ".p2align 6\n"              /* inner loop on a 64-byte boundary */
         "2:\n\t"
         "cmpb $0, (%[p])\n\t"
         "je 3f\n\t"                  /* branch outcome determined by table */
@@ -1569,6 +1575,7 @@ static u64 count_decisions(const u8 *decisions, size_t n, unsigned n_reps)
         "cbz %w[r], 4f\n"
         "1:\n\t"
         "mov %[p], %[arr]\n"
+        ".p2align 6\n"              /* inner loop on a 64-byte boundary */
         "2:\n\t"
         "ldrb %w[v], [%[p]], #1\n\t"
         "cbz %w[v], 3f\n\t"          /* branch outcome determined by table */
@@ -1609,6 +1616,7 @@ static u64 count_decisions(const u8 *decisions, size_t n, unsigned n_reps)
         "jz 4f\n"                                                         \
         "1:\n\t"                                                          \
         "mov %[arr], %[p]\n"                                              \
+        ".p2align 6\n"              /* block loop on a 64-byte boundary */ \
         "2:\n\t"                                                          \
         ".set .Lbb_site, 0\n\t"                                           \
         ".rept " #N "\n\t"                                                \
@@ -1636,6 +1644,7 @@ static u64 count_decisions(const u8 *decisions, size_t n, unsigned n_reps)
         "cbz %w[r], 4f\n"                                                 \
         "1:\n\t"                                                          \
         "mov %[p], %[arr]\n"                                              \
+        ".p2align 6\n"              /* block loop on a 64-byte boundary */ \
         "2:\n\t"                                                          \
         ".set .Lbb_site, 0\n\t"                                           \
         ".rept " #N "\n\t"                                                \
@@ -2089,8 +2098,11 @@ static void run_test3(FILE *report)
  *
  * ═══════════════════════════════════════════════════════════════════════════ */
 
-/* Branchless version — arithmetic mask, no conditional jump possible */
-__attribute__((noinline))
+/* Branchless version — arithmetic mask, no conditional jump possible.  A C
+ * function, so the asm kernels' .p2align cannot reach its loop; aligning
+ * the function fixes its line offset, and the loop's offset then depends
+ * only on the compiler's code for this function. */
+__attribute__((noinline, aligned(64)))
 static u64 sum_branchless(const u8 *arr, size_t n, unsigned n_reps)
 {
     u64 acc = 0;
@@ -3023,6 +3035,7 @@ static void run_test5(FILE *report)
         "jz 4f\n\t"                                                       \
         "test %k[c], %k[c]\n\t"                                           \
         "jz 4f\n"                                                         \
+        ".p2align 6\n"              /* outer loop on a 64-byte boundary */ \
         "1:\n\t"                                                          \
         "mov %k[c], %k[i]\n"                                              \
         "2:\n\t"                                                          \
@@ -3042,6 +3055,7 @@ static void run_test5(FILE *report)
     __asm__ __volatile__(                                                 \
         "cbz %[l], 4f\n\t"                                                \
         "cbz %w[c], 4f\n"                                                 \
+        ".p2align 6\n"              /* outer loop on a 64-byte boundary */ \
         "1:\n\t"                                                          \
         "mov %w[i], %w[c]\n"                                              \
         "2:\n\t"                                                          \
@@ -4413,26 +4427,30 @@ typedef struct {
 } KernelDesc;
 
 #define KERNEL(fn, rev, backend) #fn, rev, backend
+/* A kernel's revision by backend: the asm kernels' loops were aligned in
+ * benchmark revision 7, which left their C fallbacks unchanged. */
+#define ASM_REV(asm_rev, c_rev) (KERNEL_ASM ? (asm_rev) : (c_rev))
 static const KernelDesc kernel_descs[] = {
-    { KERNEL(sum_threshold, 2, KERNEL_BACKEND),   "elem",  1, 0, 2, ASM_TAKEN_WHEN, "1,4" },
-    { KERNEL(sum_branchless, 1, "c"),             "elem",  0, 0, 1, NULL,           "4"   },
-    { KERNEL(count_decisions, 2, KERNEL_BACKEND), "elem",  1, 0, 2, ASM_TAKEN_WHEN, "2"   },
-    { KERNEL(pattern_sites_1, 1, KERNEL_BACKEND), "branch", 1, 0, 2, ASM_TAKEN_WHEN, "5"  },
+    { KERNEL(sum_threshold, ASM_REV(3, 2), KERNEL_BACKEND), "elem",  1, 0, 2, ASM_TAKEN_WHEN, "1,4" },
+    { KERNEL(sum_branchless, 2, "c"),             "elem",  0, 0, 1, NULL,           "4"   },
+    { KERNEL(count_decisions, ASM_REV(3, 2), KERNEL_BACKEND), "elem",  1, 0, 2, ASM_TAKEN_WHEN, "2"   },
+    { KERNEL(pattern_sites_1, ASM_REV(2, 1), KERNEL_BACKEND), "branch", 1, 0, 2, ASM_TAKEN_WHEN, "5"  },
 #if KERNEL_ASM
-    { KERNEL(pattern_sites_4, 1, KERNEL_BACKEND),   "branch", 4,   0, 5,   ASM_TAKEN_WHEN, "5" },
-    { KERNEL(pattern_sites_16, 1, KERNEL_BACKEND),  "branch", 16,  0, 17,  ASM_TAKEN_WHEN, "5" },
-    { KERNEL(pattern_sites_64, 1, KERNEL_BACKEND),  "branch", 64,  0, 65,  ASM_TAKEN_WHEN, "5" },
-    { KERNEL(pattern_sites_256, 1, KERNEL_BACKEND), "branch", 256, 0, 257, ASM_TAKEN_WHEN, "5" },
-    { KERNEL(pattern_sites_512, 1, KERNEL_BACKEND), "branch", 512, 0, 513, ASM_TAKEN_WHEN, "5" },
+    { KERNEL(pattern_sites_4, 2, KERNEL_BACKEND),   "branch", 4,   0, 5,   ASM_TAKEN_WHEN, "5" },
+    { KERNEL(pattern_sites_16, 2, KERNEL_BACKEND),  "branch", 16,  0, 17,  ASM_TAKEN_WHEN, "5" },
+    { KERNEL(pattern_sites_64, 2, KERNEL_BACKEND),  "branch", 64,  0, 65,  ASM_TAKEN_WHEN, "5" },
+    { KERNEL(pattern_sites_256, 2, KERNEL_BACKEND), "branch", 256, 0, 257, ASM_TAKEN_WHEN, "5" },
+    { KERNEL(pattern_sites_512, 2, KERNEL_BACKEND), "branch", 512, 0, 513, ASM_TAKEN_WHEN, "5" },
 #endif
     { KERNEL(dispatch_indexed, 1, "c"),           "call",  0, 1, 2, NULL,           "3"   },
-    { KERNEL(loop_exit, 1, KERNEL_BACKEND),       "iter",  0, 0, 1, NULL,           "6"   },
-    { KERNEL(loop_exit_body2, 1, KERNEL_BACKEND), "iter",  0, 0, 1, NULL,           "6"   },
+    { KERNEL(loop_exit, ASM_REV(2, 1), KERNEL_BACKEND), "iter",  0, 0, 1, NULL,           "6"   },
+    { KERNEL(loop_exit_body2, ASM_REV(2, 1), KERNEL_BACKEND), "iter",  0, 0, 1, NULL,           "6"   },
     /* Calls generated code (Tests 7 and 8); its sites are checked by the emitter's
      * validator and check_layout.py, not by check_kernels.sh. */
     { KERNEL(layout_chain, 1, LAYOUT_BACKEND),    "site",  -1, -1, -1, NULL,        "7,8" },
 };
 #undef KERNEL
+#undef ASM_REV
 
 /* Writes s as a JSON string, escaping quotes, backslashes and control
  * bytes; other bytes (UTF-8) pass through. */

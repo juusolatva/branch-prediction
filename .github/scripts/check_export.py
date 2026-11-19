@@ -16,7 +16,8 @@ its training.  Every Test 7 and 8 layout is emitted again here,
 independently of the C emitter (Test 8's routes rebuilt from the seed),
 and must match its recorded hash or input, size, boundary counts or route
 statistics, and branch totals.  Revision 4 exports (Tests 1-6), revision 5
-exports (also Test 7) and revision 6 exports (also Test 8) are accepted.
+exports (also Test 7), revision 6 exports (also Test 8) and revision 7
+exports (fixed kernel loop alignment, same records) are accepted.
 
 Input records: every measured row of Tests 1-5 and 8 must have one.  Both rows of
 a pair must have equal work and, where recorded, equal item and
@@ -57,7 +58,7 @@ PROFILES = ("quick", "standard", "research")
 TEST_IDS = {1: "threshold-sum", 2: "bias-ordering", 3: "indirect-dispatch",
             4: "branch-vs-branchless", 5: "pattern-matrix", 6: "loop-exits",
             7: "branch-throughput", 8: "taken-working-set"}
-REVISIONS = (4, 5, 6)
+REVISIONS = (4, 5, 6, 7)
 FIRST_REVISION = {7: 5, 8: 6}   # tests added after revision 4
 T7_KINDS = ("jump", "taken", "not-taken", "fill")
 T7_PAIRS = ((0, 1), (3, 2))    # (control, tested) kinds of one geometry

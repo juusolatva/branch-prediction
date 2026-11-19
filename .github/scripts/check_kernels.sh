@@ -26,6 +26,11 @@
 #   Every kernel except sum_branchless: no branchless instruction; every
 #       kernel: no SIMD.
 #   Every kernel: exactly one function body (no clone or duplicate).
+#   Fixed placement (revision 7): the inner loop of sum_threshold,
+#       count_decisions and every pattern_sites_N, and the outer loop of
+#       both loop_exit kernels (their .p2align 6), start on a 64-byte
+#       boundary; so does the function sum_branchless (aligned(64)).  A
+#       C-kernel build has no asm loops and checks sum_branchless only.
 #
 # A data branch is a forward conditional branch that starts and lands inside
 # a loop (between a backward branch and its target) and whose condition
@@ -376,6 +381,55 @@ fi
 
 fail=0
 
+# loop_starts <function regex>: the targets of the function's backward
+# conditional branches (loop starts), as decimal addresses, ascending.
+loop_starts() {
+    printf '%s\n' "$disassembly" | awk -v re="^[0-9a-f]+ <($1)(\\\\.[^>]*)?>:\$" \
+        -v cond="^$cond_branch" '
+        function hex(s,    i, n) {
+            n = 0
+            for (i = 1; i <= length(s); i++)
+                n = n * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1
+            return n
+        }
+        $0 ~ re       { in_fn = 1; next }
+        in_fn && /^$/ { in_fn = 0 }
+        in_fn {
+            # "  addr:<tab>insn"; AArch64 objdump also tabs the operands.
+            at = $0; sub(/:.*/, "", at); gsub(/ /, "", at)
+            ins = $0; sub(/^[^\t]*\t/, "", ins); gsub(/\t/, " ", ins)
+            if (ins !~ cond) next
+            if (match(ins, /[0-9a-f]+ </) == 0) next
+            to = substr(ins, RSTART, RLENGTH - 2)
+            if (hex(to) < hex(at)) print hex(to)
+        }' | sort -n | uniq
+}
+
+# aligned <label> <function regex> inner|outer|function: the inner loop
+# (latest loop start), the outer loop (earliest) or the function itself
+# must start on a 64-byte boundary.
+aligned() {
+    label=$1 re=$2 what=$3
+    if [ "$what" = function ]; then
+        at=$(printf '%s\n' "$disassembly" |
+             awk -v re="^[0-9a-f]+ <($re)(\\\\.[^>]*)?>:\$" '$0 ~ re { print $1; exit }')
+        at=${at:+$(printf '%d' "0x$at")}
+    else
+        starts=$(loop_starts "$re")
+        if [ "$what" = inner ]; then at=$(printf '%s\n' "$starts" | tail -n 1)
+        else at=$(printf '%s\n' "$starts" | head -n 1); fi
+    fi
+    what_name=$what
+    [ "$what" = function ] || what_name="$what loop"
+    if [ -z "$at" ]; then
+        echo "FAIL $label: no $what_name found"; fail=1
+    elif [ $((at % 64)) -ne 0 ]; then
+        echo "FAIL $label: $what_name at offset $((at % 64)) of its 64-byte line, expected 0"; fail=1
+    else
+        echo "ok   $label: $what_name on a 64-byte boundary"
+    fi
+}
+
 # check <label> <function regex> <mode> [N]
 #   modes: data-branch N, no-data-branch, indirect-call N, loop-exit, sites N
 check() {
@@ -456,6 +510,19 @@ else
 fi
 check "Test 6 loop_exit"                  'loop_exit'                 loop-exit
 check "Test 6 loop_exit_body2"            'loop_exit_body2'           loop-exit
+
+aligned "Test 4 sum_branchless" 'sum_branchless' function
+if c_kernel_build; then
+    echo "skip loop alignment of the asm kernels: C-kernel build"
+else
+    aligned "Test 1/4 sum_threshold"  'sum_threshold'   inner
+    aligned "Test 2 count_decisions"  'count_decisions' inner
+    for k in $pattern_kernels; do
+        aligned "Test 5 $k" "$k" inner
+    done
+    aligned "Test 6 loop_exit"        'loop_exit'       outer
+    aligned "Test 6 loop_exit_body2"  'loop_exit_body2' outer
+fi
 
 set -- $(leaves)
 shapes=$(leaf_shapes)

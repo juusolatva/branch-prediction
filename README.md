@@ -188,7 +188,7 @@ per trial for Test 3); case-insensitive `K`/`M` suffixes mean powers of
 always makes `--size` calls. Neither option changes Tests 5–8, whose
 sizes come from `--profile`. The defaults (`--size 4M --reps 64`)
 match the sizes in [RESULTS.md](RESULTS.md), but those historical
-revision 1 results are not directly comparable with revision 6.
+revision 1 results are not directly comparable with revision 7.
 `--cpu <N>` pins the whole run to CPU N before the counters open, which
 keeps the scheduler from moving it between cores (e.g. P- and E-cores).
 If the CPU cannot be used, a warning says so, the banner and report say
@@ -404,7 +404,10 @@ builds are not run.sh's, so only the comparison between pads counts.
 `ROUNDS`, `TRIALS`, `TESTS`, `PADS`, `MAX_PLACEMENTS`, `CONTROL`, `ALIGN` and
 `BENCH_CPU` override the defaults (both
 scripts take `BENCH_CPU`, not `CPU`, because openSUSE's `/etc/profile`
-exports `CPU` as the machine name). A Tests 1–4 run
+exports `CPU` as the machine name). Pinning chooses the CPU but does not
+keep other processes off it or off its hyperthread sibling, so run on an
+idle machine: check `uptime` first, and read the archived `*.load.txt`
+files afterwards. A Tests 1–4 run
 with `-n 6` takes about 1.5 minutes on the Ryzen 5 9600X and 6.5 on the
 Raspberry Pi 4. With GCC's two offsets plus the control, the defaults make
 18 runs (three builds, six rounds), about 30 minutes and two hours
@@ -434,7 +437,33 @@ The banner and report also show the **benchmark revision**. It goes up
 whenever a change alters what is measured (inputs, warm-up, pairing,
 summaries), even when the test numbers stay the same. Results from
 different revisions are not comparable; the entries in RESULTS.md so far
-are revision 1, and this version is revision 6.
+are revision 1, and this version is revision 7.
+
+### Revision 7 migration
+
+Revision 7 fixes where the asm kernels' loops sit. The placement A/Bs
+([2026-11-05](docs/placement-ab-2026-11-05/README.md),
+[2026-11-18](docs/placement-ab-2026-11-18/README.md)) showed that a
+kernel's offset within its 64-byte line, and on the Cortex-A72 within its
+16-byte block, changes Tests 1–4 by up to 2× with identical instructions,
+and any unrelated edit could move it. Now the inner loops of
+`sum_threshold`, `count_decisions` and every `pattern_sites_N` start on a
+64-byte boundary (`.p2align 6` inside their asm block; its padding runs
+once per pass), as do the outer loops of `loop_exit` and
+`loop_exit_body2` (padding once per call; their inner loop follows a
+single `mov`). `sum_branchless`, a C function, is aligned to 64 bytes as
+a whole. Instructions, inputs, grids and protocol are unchanged, but
+timings can change, so revision 6 and 7 numbers are not comparable.
+`dispatch_indexed` and its leaves (Test 3) and the C-kernel fallback keep
+the compiler's placement. Tests 7–8 layout replication, from the same
+[contract](docs/superpowers/plans/2026-11-18-stage4-layout-replication.md),
+will be revision 8. The export stays schema 2;
+`check_export.py` reads revisions 4–7. The [aligned-build placement
+A/B](docs/placement-ab-2026-11-19/README.md) on the four machines found
+no line-offset effect left in Tests 1, 2, 4 and 6 (Test 3's kernels did
+not move; on Haswell, Test 6 still depends on `loop_exit`'s absolute
+address), and records which old placement each machine's revision-7
+numbers correspond to.
 
 ### Revision 6 migration
 
@@ -537,7 +566,7 @@ runs from an earlier version (single trial, no cycle counter, older
 Test 3 labels). Suffixes such as `(WSL2)` in headings, and clocks where
 Linux reports none, were added by hand.
 
-Keep revision 6 runs in a clearly labelled subsection, separate from the
+Keep revision 7 runs in a clearly labelled subsection, separate from the
 historical revision 1 data. When adding the first newer entry, update the
 RESULTS.md opening notice so “all entries” no longer describes revision 1.
 For all eight tests use

@@ -1,12 +1,18 @@
 # Stage 4, fourth milestone: layout replication for Tests 7 and 8, fixed kernel loop alignment
 
-Status: **decided 2026-11-19, not implemented.** This contract covers the
-fourth Stage 4 checklist item in `PLAN.md`, layout replication, for the
-generated-code tests (Tests 7 and 8). For the static asm kernels of
-Tests 1–6, which cannot be moved at run time, revision 7 instead fixes the
-inner loops' alignment, so that placement stops changing between builds
-(see "Static kernels: fixed loop alignment"). The optional front-end PMU
-groups are not part of it.
+Status: **decided 2026-11-19.** This contract covers the fourth Stage 4
+checklist item in `PLAN.md`, layout replication, for the generated-code
+tests (Tests 7 and 8). For the static asm kernels of Tests 1–6, which
+cannot be moved at run time, it instead fixes the inner loops' alignment,
+so that placement stops changing between builds (see "Static kernels:
+fixed loop alignment"). The optional front-end PMU groups are not part of
+it.
+
+It ships in two benchmark revisions, so that every revision number names
+one measured protocol:
+
+- **Revision 7:** the fixed loop alignment (implemented 2026-11-19).
+- **Revision 8:** Tests 7–8 layout replication.
 
 ## Why
 
@@ -33,19 +39,24 @@ because the benchmark chooses its addresses at run time.
 - Tests 7 and 8 keep their ids (`branch-throughput`, `taken-working-set`)
   and go to test revision 2. They stay opt-in; the default selection is
   still Tests 1–4.
-- `BENCH_REVISION` 7, `profile_revision` 4. Tests 1–6 keep their inputs,
-  grids and protocol, and their kernels keep their instructions, but the
-  asm kernels' inner loops get a fixed alignment, so revision-6 and
-  revision-7 numbers of every test are not comparable. Revision-6 Test 7/8 rows are one
-  replica each and are not comparable with revision-7 rows. Comparing
-  them would compare one sample with a distribution.
+- `BENCH_REVISION` 7: Tests 1–8 keep their inputs, grids and protocol,
+  and their kernels keep their instructions, but the asm kernels' loops
+  get a fixed alignment, so revision-6 and revision-7 numbers of every
+  test are not comparable. `profile_revision` stays 3.
+- `BENCH_REVISION` 8, `profile_revision` 4: Tests 7–8 replication.
+  Revision-7 Test 7/8 rows are one replica each and are not comparable
+  with revision-8 rows; comparing them would compare one sample with a
+  distribution. Tests 1–6 are unchanged from revision 7, but kernel
+  addresses can move; with their loops aligned, only Test 3's placement
+  can change.
 - The export stays schema 2. Replication adds variants, pairs and
   parameters, not new record types. `MAX_PARAMS` grows from 16 to 20,
   because Test 7 already uses all 16. `pair_info[]` becomes growable like
   `trial_log[]` (research Test 7 needs 160 × R pairs against today's
   `MAX_PAIRS` 256).
-- `check_export.py` accepts revisions 4–7. A revision-6 export keeps its
-  current checks (R = 1, no replica parameter).
+- `check_export.py` accepts revisions 4–8 (7 since revision 7). Revision
+  6 and 7 exports keep their current checks (R = 1, no replica
+  parameter).
 
 ## Measurement contract
 
@@ -187,12 +198,20 @@ on the Raspberry Pi 4, with identical instructions. Any unrelated edit
 could move it, so two builds were comparable only after checking their
 line offsets and 16-byte phases.
 
-1. **Change:** each asm kernel whose inner loop is the measured work
-   (`sum_threshold`, `sum_branchless`, `count_decisions`,
-   `pattern_sites_N`, `loop_exit`, `loop_exit_body2`) aligns the start of
-   its inner loop to 64 bytes with `.p2align 6` inside its asm block. The
-   padding comes before the loop and is not executed per element. The
-   instructions stay the same.
+1. **Change** (instructions unchanged):
+   - `sum_threshold`, `count_decisions` and every `pattern_sites_N` put
+     `.p2align 6` before their inner (element or block) loop inside the
+     asm block. The padding sits between the pass loop's `mov` and the
+     inner loop, so it runs once per pass, not per element.
+   - `loop_exit` and `loop_exit_body2` put it before their outer loop.
+     Padding before the inner loop would run once per loop, up to 2²⁴
+     times per call at C = 1. Their inner loop follows the outer loop's
+     single `mov`: 4 bytes in on AArch64, 2–3 on x86-64 depending on the
+     registers.
+   - `sum_branchless` is a C function, so `.p2align` inside an asm block
+     cannot reach its loop. It gets `__attribute__((aligned(64)))`, which
+     fixes the function's line offset; its loop's offset then depends only
+     on the compiler's code for this function, not on unrelated edits.
 2. **Why 64 bytes:** a line boundary is also a 32- and 16-byte boundary,
    so the loop has the same phase at every granularity the A/Bs found to
    matter, and no loop shorter than 64 bytes crosses a line. The A/Bs
@@ -214,16 +233,30 @@ line offsets and 16-byte phases.
 4. **Not covered:** `dispatch_indexed` (Test 3) and its leaves are C;
    their placement stays as GCC chooses, and its line offsets stay
    in the manifests. The C fallback kernels keep their compiler placement.
-5. **Checks:** a new `check_kernels.sh` rule (or `code_manifest.py`
-   field) requires each listed kernel's inner-loop start to be 64-byte
-   aligned in the final binary, with a negative fixture. The export's
-   kernel records can then declare `loop_align: 64`.
+5. **Checks:** `check_kernels.sh` requires the inner-loop start (latest
+   backward-branch target) of `sum_threshold`, `count_decisions` and every
+   `pattern_sites_N`, the outer-loop start (earliest) of both `loop_exit`
+   kernels, and the function `sum_branchless` to be 64-byte aligned in the
+   final binary. A C-kernel build checks only `sum_branchless`.
+   `unaligned_fixture.c` (`count_decisions` without its `.p2align`) must
+   fail it. The export does not declare the alignment; the kernel
+   revisions went up instead.
 6. **Acceptance before adopting it:** a placement A/B of the aligned build
    on the four machines (`placement-ab.sh` with pads that move the
    functions but, with the alignment, not the loops) must show that the
    pads no longer separate Tests 1, 2, 4 and 6. Test 3 is expected to
    still move. A placement A/B can also compare the aligned build with
    today's code to show which machines get faster or slower.
+   [Result](../../placement-ab-2026-11-19/README.md): passed. The first
+   `.p2align 6` absorbs every pad, so only `sum_threshold`'s entry moved
+   and Test 3 did not move either. Against the earlier A/Bs, the aligned
+   placement is the fast one for `count_decisions` on Zen 5 and Skylake
+   and the slow phase on the Pi, and the slow one for `sum_threshold` on
+   Skylake. On Haswell, Test 6's `loop_exit` separated between two
+   builds with the same line offsets (its loop at a 4 KiB page start
+   against 64 bytes later, misses unchanged): an absolute-address effect
+   that line alignment cannot remove, accepted and documented on
+   2026-11-20.
 
 ## Placement evidence
 
@@ -245,22 +278,28 @@ this contract:
 
 ## Deliverables
 
-- [ ] Fixed 64-byte inner-loop alignment in the asm kernels, its
-  `check_kernels.sh` rule and negative fixture, and the aligned-build
-  placement A/B on the four machines (accepted before the rest ships).
+- [x] Fixed 64-byte loop alignment in the asm kernels and
+  `sum_branchless`, its `check_kernels.sh` rule and negative fixture,
+  `BENCH_REVISION` 7 (2026-11-19).
+- [x] The aligned-build placement A/B on the four machines (accepted
+  before the rest ships): [2026-11-19](../../placement-ab-2026-11-19/README.md),
+  passed for line offset and phase on all four machines; palvelin's
+  Test 6 separated between equal line offsets (absolute address).
+
+Revision 8:
 
 - [ ] Replica mapping (`layout_prepare_all()` maps R copies,
   replica-major), per-replica variants, pairs and parameters, alternating
   measurement order, growable `pair_info[]`, `MAX_PARAMS` 20.
 - [ ] Replica summary in the curve tables and the ratio lines (median and
   range over replicas), replica-dependence flag, thresholds in meta.
-- [ ] `check_export.py`: revision 7, replica grid and numbering, equal
+- [ ] `check_export.py`: revision 8, replica grid and numbering, equal
   static parameters and re-emitted bytes per replica, distinct entries
   with equal page offsets, mapping order, summaries and flags; negative
   fixtures in `check_export_test.py` and `smoke_test.sh` (a changed
   replica summary cell, a duplicated entry, a missing replica).
 - [ ] `perf_test.c` (replica grids, partial replica skips after injected
   `mmap`/`mprotect` failures, order), smoke/CI greps, README Profiles
-  table and revision-7 migration section, AGENTS.md, PLAN.md.
-- [ ] Hardware: a revision-7 `collect-evidence.sh` campaign on the four
+  table and revision-8 migration section, AGENTS.md, PLAN.md.
+- [ ] Hardware: a revision-8 `collect-evidence.sh` campaign on the four
   machines, compared with the 2026-11-05 slow-state rows.
