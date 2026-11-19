@@ -187,12 +187,20 @@ on the Raspberry Pi 4, with identical instructions. Any unrelated edit
 could move it, so two builds were comparable only after checking their
 line offsets and 16-byte phases.
 
-1. **Change:** each asm kernel whose inner loop is the measured work
-   (`sum_threshold`, `sum_branchless`, `count_decisions`,
-   `pattern_sites_N`, `loop_exit`, `loop_exit_body2`) aligns the start of
-   its inner loop to 64 bytes with `.p2align 6` inside its asm block. The
-   padding comes before the loop and is not executed per element. The
-   instructions stay the same.
+1. **Change** (instructions unchanged):
+   - `sum_threshold`, `count_decisions` and every `pattern_sites_N` put
+     `.p2align 6` before their inner (element or block) loop inside the
+     asm block. The padding sits between the pass loop's `mov` and the
+     inner loop, so it runs once per pass, not per element.
+   - `loop_exit` and `loop_exit_body2` put it before their outer loop.
+     Padding before the inner loop would run once per loop, up to 2²⁴
+     times per call at C = 1. Their inner loop follows the outer loop's
+     single `mov`: 4 bytes in on AArch64, 2–3 on x86-64 depending on the
+     registers.
+   - `sum_branchless` is a C function, so `.p2align` inside an asm block
+     cannot reach its loop. It gets `__attribute__((aligned(64)))`, which
+     fixes the function's line offset; its loop's offset then depends only
+     on the compiler's code for this function, not on unrelated edits.
 2. **Why 64 bytes:** a line boundary is also a 32- and 16-byte boundary,
    so the loop has the same phase at every granularity the A/Bs found to
    matter, and no loop shorter than 64 bytes crosses a line. The A/Bs
@@ -214,10 +222,14 @@ line offsets and 16-byte phases.
 4. **Not covered:** `dispatch_indexed` (Test 3) and its leaves are C;
    their placement stays as GCC chooses, and its line offsets stay
    in the manifests. The C fallback kernels keep their compiler placement.
-5. **Checks:** a new `check_kernels.sh` rule (or `code_manifest.py`
-   field) requires each listed kernel's inner-loop start to be 64-byte
-   aligned in the final binary, with a negative fixture. The export's
-   kernel records can then declare `loop_align: 64`.
+5. **Checks:** `check_kernels.sh` requires the inner-loop start (latest
+   backward-branch target) of `sum_threshold`, `count_decisions` and every
+   `pattern_sites_N`, the outer-loop start (earliest) of both `loop_exit`
+   kernels, and the function `sum_branchless` to be 64-byte aligned in the
+   final binary. A C-kernel build checks only `sum_branchless`.
+   `unaligned_fixture.c` (`count_decisions` without its `.p2align`) must
+   fail it. The export does not declare the alignment; the kernel
+   revisions went up instead.
 6. **Acceptance before adopting it:** a placement A/B of the aligned build
    on the four machines (`placement-ab.sh` with pads that move the
    functions but, with the alignment, not the loops) must show that the
@@ -245,9 +257,11 @@ this contract:
 
 ## Deliverables
 
-- [ ] Fixed 64-byte inner-loop alignment in the asm kernels, its
-  `check_kernels.sh` rule and negative fixture, and the aligned-build
-  placement A/B on the four machines (accepted before the rest ships).
+- [x] Fixed 64-byte loop alignment in the asm kernels and
+  `sum_branchless`, its `check_kernels.sh` rule and negative fixture,
+  `BENCH_REVISION` 7 (2026-11-19).
+- [ ] The aligned-build placement A/B on the four machines (accepted
+  before the rest ships).
 
 - [ ] Replica mapping (`layout_prepare_all()` maps R copies,
   replica-major), per-replica variants, pairs and parameters, alternating
