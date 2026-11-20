@@ -409,8 +409,16 @@ with GCC 14–15 on x86-64 and AArch64 (two line offsets per kernel) and in
 set to N, so smaller steps survive: on AArch64 `ALIGN=4` moves every kernel
 by exactly the pad (on x86-64 the JCC padding still redistributes it). Those
 builds are not run.sh's, so only the comparison between pads counts.
-`ROUNDS`, `TRIALS`, `TESTS`, `PADS`, `MAX_PLACEMENTS`, `CONTROL`, `ALIGN` and
-`BENCH_CPU` override the defaults (both
+`GRANULE=4096` compares absolute addresses instead of line offsets: the pads
+must be multiples of 64 (default 0, 64, 128, 192, 256, 512, 1024, 2048 and
+4032, all kept), every build must keep pad 0's line offsets, the placements
+are each kernel's offset within a 4 KiB page, and the control is pad 4096.
+It tests effects that line alignment cannot remove, such as Haswell's Test 6
+`loop_exit` with its loop at a page start ([2026-11-19
+A/B](docs/placement-ab-2026-11-19/README.md)); on palvelin,
+`GRANULE=4096 TESTS=6 ./placement-ab.sh` covers that case.
+`ROUNDS`, `TRIALS`, `TESTS`, `PADS`, `MAX_PLACEMENTS`, `CONTROL`, `ALIGN`,
+`GRANULE` and `BENCH_CPU` override the defaults (both
 scripts take `BENCH_CPU`, not `CPU`, because openSUSE's `/etc/profile`
 exports `CPU` as the machine name). Pinning chooses the CPU but does not
 keep other processes off it or off its hyperthread sibling, so run on an

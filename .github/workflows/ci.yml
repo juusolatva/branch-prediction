@@ -181,6 +181,15 @@ jobs:
           PADS="0 32" ROUNDS=1 TRIALS=1 TESTS=1 ./placement-ab.sh
           grep -q '^| 32 | 32 | ' placement-ab-*/analysis.md
 
+      # GRANULE=4096 moves the kernels by whole lines only and compares their
+      # page offsets; the script fails if a pad changes a line offset.
+      - name: Placement A/B with GRANULE=4096 moves only absolute addresses
+        run: |
+          rm -rf placement-ab-*
+          GRANULE=4096 PADS="0 64" CONTROL=0 ROUNDS=1 TRIALS=1 TESTS=1 ./placement-ab.sh
+          grep -q '^| 64 | 64 | ' placement-ab-*/analysis.md
+          grep -q 'Kernel page offsets (link address % 4096)' placement-ab-*/analysis.md
+
       # ALIGN=4 must keep a 4-byte pad on AArch64 (x86-64's JCC padding
       # redistributes it, so the exact shift is checked on arm64 only).
       - name: Placement A/B with ALIGN=4 moves the kernels by 4 bytes
