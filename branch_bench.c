@@ -3797,8 +3797,8 @@ static LayoutStatus layout_emit_row(LayoutRow *r)
     const size_t nodes = r->spec.nodes;
     size_t *sequential = NULL;
     if (!r->order) {
-        sequential = malloc((nodes ? nodes : 1) * sizeof *sequential);
-        if (!sequential) { perror("malloc"); exit(1); }
+        sequential = calloc(nodes ? nodes : 1, sizeof *sequential);
+        if (!sequential) { perror("calloc"); exit(1); }
         for (size_t i = 0; i < nodes; i++) sequential[i] = i;
     }
     r->code = malloc(r->info.bytes);
