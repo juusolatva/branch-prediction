@@ -21,7 +21,9 @@
 # 64, so every build keeps pad 0's line offsets (checked), and placements
 # differ in their offsets within a 4 KiB page. The default pads then move the
 # kernels by 0-4032 bytes, every placement is kept, and the control is pad
-# 4096 (pad 0's page offsets one page later).
+# 4096 (pad 0's page offsets one page later). A pad with an earlier pad's
+# page offsets (e.g. 4224 after 128) is kept too, as another same-offset
+# control. PADS may be separated by spaces, tabs or newlines.
 #
 # The result is placement-ab-<host>-<time>/ with analysis.md, and a .tar.gz
 # with a .sha256 file; keep them local (.gitignore excludes them).
@@ -184,6 +186,13 @@ for pad in $pads; do
         failed=1
         finish
     fi
+    if [ -n "${seen[$sig]:-}" ] && [ "$granule" = 4096 ] && [[ " ${kept[*]} " != *" $pad "* ]]; then
+        # Absolute mode: a pad with an earlier pad's page offsets is a
+        # same-offset control at another address, so keep it.
+        kept+=("$pad")
+        echo "pad $pad: same page offsets as pad ${seen[$sig]}, kept as a control"
+        continue
+    fi
     if [ -n "${seen[$sig]:-}" ]; then
         echo "pad $pad: same offsets as pad ${seen[$sig]}, skipped"
         rm -f "$out/build/pad-$pad" "$out/build/placement-pad-$pad.h"
@@ -194,7 +203,7 @@ for pad in $pads; do
     echo "pad $pad: $(cat "$out/build/pad-$pad.summary")"
 done
 # The control shares pad 0's offsets, so check before adding it.
-if [ ${#kept[@]} -lt 2 ]; then
+if [ ${#seen[@]} -lt 2 ]; then
     echo "FAILED: the pads gave only one placement; try other PADS" \
          "or a larger MAX_PLACEMENTS" >&2
     failed=1
