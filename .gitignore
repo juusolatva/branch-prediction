@@ -15,3 +15,4 @@ build_wrapper_output/
 /placement-ab-*.tar.gz
 /placement-ab-*.tar.gz.sha256
 /placement-ab-*/
+__pycache__/

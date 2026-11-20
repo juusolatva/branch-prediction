@@ -17,6 +17,12 @@
 # other absolute addresses. Every build's normalized kernel disassembly must
 # equal pad 0's, and every run must pass check_export.py and be pinned.
 #
+# GRANULE=4096 compares absolute addresses instead: the pads are multiples of
+# 64, so every build keeps pad 0's line offsets (checked), and placements
+# differ in their offsets within a 4 KiB page. The default pads then move the
+# kernels by 0-4032 bytes, every placement is kept, and the control is pad
+# 4096 (pad 0's page offsets one page later).
+#
 # The result is placement-ab-<host>-<time>/ with analysis.md, and a .tar.gz
 # with a .sha256 file; keep them local (.gitignore excludes them).
 #
@@ -27,9 +33,12 @@
 #                     full Williams design, n rounds for n builds, 2n if n is odd)
 #   TRIALS=N          trials per comparison (default: 6)
 #   TESTS="1 2 3 4"   tests to run (default: Tests 1-4)
-#   PADS="0 4 ..."    candidate pads in bytes (default: 0 4 8 ... 60)
-#   MAX_PLACEMENTS=N  distinct placements to keep, pad 0 included (default: 3)
-#   CONTROL=0         leave out the pad-64 control
+#   PADS="0 4 ..."    candidate pads in bytes (default: 0 4 8 ... 60; with
+#                     GRANULE=4096, 0 64 128 192 256 512 1024 2048 4032)
+#   MAX_PLACEMENTS=N  distinct placements to keep, pad 0 included (default: 3;
+#                     with GRANULE=4096, every pad)
+#   CONTROL=0         leave out the control (pad 64, or 4096 with GRANULE=4096)
+#   GRANULE=N         64 (line offsets, default) or 4096 (page offsets)
 #   ALIGN=N           GCC code alignment for every build (power of two, 1-64;
 #                     default: GCC's own, as in run.sh)
 # Needs gcc, python3, git and binutils (objdump, nm, readelf).
@@ -40,11 +49,18 @@ cd "$(dirname "$0")"
 rounds=${ROUNDS:-}
 trials=${TRIALS:-6}
 tests=${TESTS:-"1 2 3 4"}
-pads=${PADS:-"$(seq -s ' ' 0 4 60)"}
-max_placements=${MAX_PLACEMENTS:-3}
+granule=${GRANULE:-64}
+case $granule in
+    64)   default_pads="$(seq -s ' ' 0 4 60)"; default_max=3 ;;
+    4096) default_pads="0 64 128 192 256 512 1024 2048 4032"; default_max=1000 ;;
+    *) echo "GRANULE must be 64 or 4096: '$granule'" >&2; exit 1 ;;
+esac
+pads=${PADS:-$default_pads}
+max_placements=${MAX_PLACEMENTS:-$default_max}
 control=${CONTROL:-1}
 align=${ALIGN:-}
 arch=$(uname -m)
+export PLACEMENT_GRANULE=$granule
 
 case $align in
     ''|1|2|4|8|16|32|64) ;;
@@ -55,6 +71,11 @@ for n in ${rounds:-1} "$trials" "$max_placements" $pads; do
 done
 [ "${rounds:-1}" -ge 1 ] || { echo "ROUNDS must be at least 1" >&2; exit 1; }
 [ "${pads%% *}" = 0 ] || { echo "PADS must start with 0 (the ordinary build)" >&2; exit 1; }
+if [ "$granule" = 4096 ]; then
+    for n in $pads; do
+        [ $((n % 64)) -eq 0 ] || { echo "with GRANULE=4096, PADS must be multiples of 64: '$n'" >&2; exit 1; }
+    done
+fi
 test_args=()
 for t in $tests; do
     case $t in [1-8]) test_args+=(-t "$t") ;; *) echo "unknown test: $t" >&2; exit 1 ;; esac
@@ -84,12 +105,13 @@ fi
 out="placement-ab-$(hostname)-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$out/build"
 helper=.github/scripts/placement_ab.py
+echo "$granule" >"$out/granule.txt"
 
 {
     echo "## date";      date -Iseconds
     echo "## uname";     uname -a
     echo "## commit";    git describe --always --dirty 2>/dev/null || echo unknown
-    echo "## settings";  echo "cpu=$cpu rounds=$rounds trials=$trials tests=$tests pads=$pads max_placements=$max_placements control=$control align=${align:-default}"
+    echo "## settings";  echo "cpu=$cpu rounds=$rounds trials=$trials tests=$tests pads=$pads max_placements=$max_placements control=$control align=${align:-default} granule=$granule"
     echo "## perf_event_paranoid"; echo "$paranoid"
     echo "## gcc";       gcc --version | head -1
     echo "## lscpu";     lscpu 2>/dev/null || echo unavailable
@@ -139,6 +161,7 @@ build() {  # pad -> $out/build/pad-P, its manifest, offsets and normalized kerne
         -o "$bin" branch_bench.c \
     && python3 .github/scripts/code_manifest.py "$bin" --output "$bin.code.json" \
     && python3 "$helper" signature "$bin.code.json" >"$bin.signature" \
+    && PLACEMENT_GRANULE=64 python3 "$helper" signature "$bin.code.json" >"$bin.lines" \
     && python3 "$helper" summary "$bin.code.json" >"$bin.summary" \
     && python3 "$helper" kernels "$bin" >"$bin.kernels.txt"
 }
@@ -155,8 +178,14 @@ for pad in $pads; do
         finish
     fi
     sig=$(cat "$out/build/pad-$pad.signature")
+    if [ "$granule" = 4096 ] && ! cmp -s "$out/build/pad-0.lines" "$out/build/pad-$pad.lines"; then
+        echo "FAILED: pad $pad changed line offsets, so it does not move only the absolute" \
+             "address (see $out/build/pad-$pad.lines)" >&2
+        failed=1
+        finish
+    fi
     if [ -n "${seen[$sig]:-}" ]; then
-        echo "pad $pad: same line offsets as pad ${seen[$sig]}, skipped"
+        echo "pad $pad: same offsets as pad ${seen[$sig]}, skipped"
         rm -f "$out/build/pad-$pad" "$out/build/placement-pad-$pad.h"
         continue
     fi
@@ -166,19 +195,24 @@ for pad in $pads; do
 done
 # The control shares pad 0's offsets, so check before adding it.
 if [ ${#kept[@]} -lt 2 ]; then
-    echo "FAILED: the pads gave only one line-offset placement; try other PADS" \
+    echo "FAILED: the pads gave only one placement; try other PADS" \
          "or a larger MAX_PLACEMENTS" >&2
     failed=1
     finish
 fi
-if [ "$control" = 1 ] && [[ " ${kept[*]} " != *" 64 "* ]]; then
-    if ! build 64 >"$out/build/pad-64.build.txt" 2>&1; then
-        echo "FAILED: build of pad 64 (see $out/build/pad-64.build.txt)" >&2
+if [ "$control" = 1 ] && [[ " ${kept[*]} " != *" $granule "* ]]; then
+    if ! build "$granule" >"$out/build/pad-$granule.build.txt" 2>&1; then
+        echo "FAILED: build of pad $granule (see $out/build/pad-$granule.build.txt)" >&2
         failed=1
         finish
     fi
-    kept+=(64)
-    echo "pad 64 (control): $(cat "$out/build/pad-64.summary")"
+    if [ "$granule" = 4096 ] && ! cmp -s "$out/build/pad-0.lines" "$out/build/pad-$granule.lines"; then
+        echo "FAILED: the control pad $granule changed line offsets" >&2
+        failed=1
+        finish
+    fi
+    kept+=("$granule")
+    echo "pad $granule (control): $(cat "$out/build/pad-$granule.summary")"
 fi
 
 for pad in "${kept[@]}"; do
