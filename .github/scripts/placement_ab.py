@@ -183,12 +183,15 @@ def load_run(path):
             continue
         label = f"T{p['test']} {p['ratio_label']}"
         kernels_ = {variants[p['test'], p[side]]['kernel'] for side in ('a', 'b')}
-        shared[f'ratio: {label}'].append(p['slowdown'])
+        if p['slowdown'] is not None:
+            shared[f'ratio: {label}'].append(p['slowdown'])
         measured[f'ratio: {label}'] = kernels_
         if p['effective_cost'] is not None and p['cost_status'] == 'resolved':
             metrics[f'cost: {label}'] = p['effective_cost']
             measured[f'cost: {label}'] = kernels_
     for name, values in shared.items():  # one pair, or the median over replicas as reported
+        if not values:
+            continue
         values.sort()
         n = len(values)
         metrics[name] = values[n // 2] if n % 2 else (values[n // 2 - 1] + values[n // 2]) / 2

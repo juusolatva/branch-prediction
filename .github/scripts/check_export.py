@@ -1146,18 +1146,33 @@ def check_layout_replication(records, variants, test):
         page = first["params"].get("page_size", 4096)
         check(len(set(entries)) == len(entries), f"{where}: replicas share an entry address")
         check(len({e % page for e in entries}) == 1, f"{where}: replicas differ in page offset")
-    # Measurement order: each pair by its first trial; its replica and the
-    # grid position of its control row.
+    # Ratio labels: each pair's names its control row's geometry, and the
+    # replicas of one geometry pair share it.
     grid_row = {}
     for g, (cell, rows) in enumerate(geoms):
         for r, v in rows.items():
             grid_row[v["variant"]] = (g, r)
-    first_seq = {}
+    pairs = [p for p in by_type(records, "pair") if p["test"] == test]
+    for p in pairs:
+        cell, b = geoms[grid_row[p["a"]][0]][0], geoms[grid_row[p["b"]][0]][0]
+        if test == 7:
+            want = f"N={cell[0]} S={cell[2]} P={cell[1]}: {T7_KINDS[b[3]]} vs {T7_KINDS[cell[3]]}"
+        else:
+            want = f"N={cell[0]} S={cell[1]} P=0: permuted vs sequential"
+        check(p["ratio_label"] == want,
+              f"Test {test} pair {p['pair']}: ratio label {p['ratio_label']!r}, geometry gives {want!r}")
+    # Measurement order: every pair's trials are contiguous (no other pair's
+    # trial between its first and last); pairs by their first trial, each
+    # as its replica and the grid position of its control row.
+    span = {}
     for t in by_type(records, "trial"):
         if t["test"] == test:
-            first_seq[t["pair"]] = min(first_seq.get(t["pair"], t["seq"]), t["seq"])
-    pairs = sorted((p for p in by_type(records, "pair") if p["test"] == test),
-                   key=lambda p: first_seq[p["pair"]])
+            lo, hi = span.get(t["pair"], (t["seq"], t["seq"]))
+            span[t["pair"]] = (min(lo, t["seq"]), max(hi, t["seq"]))
+    pairs.sort(key=lambda p: span[p["pair"]][0])
+    for x, y in zip(pairs, pairs[1:]):
+        check(span[x["pair"]][1] < span[y["pair"]][0],
+              f"Test {test}: trials of pairs {x['pair']} and {y['pair']} are interleaved")
     actual = [(grid_row[p["a"]][1], grid_row[p["a"]][0]) for p in pairs]
     expected = []
     for r in range(layout_replicas(meta)):
@@ -1166,7 +1181,8 @@ def check_layout_replication(records, variants, test):
     check(actual == expected, f"Test {test}: pairs were not measured replica by replica in "
           "alternating grid order")
     ok(f"Test {test}: {len(geoms)} geometries x {layout_replicas(meta)} replicas: shared bytes "
-       "and page offsets at distinct entries, replica-major mapping, alternating measurement order")
+       "and page offsets at distinct entries, replica-major mapping, geometry ratio labels, "
+       "contiguous pairs in alternating measurement order")
 
 
 MASK64 = (1 << 64) - 1

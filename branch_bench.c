@@ -3738,13 +3738,16 @@ typedef struct {
     const char *unit_title;  /* "Sites" or "Jumps" */
     char      (*labels)[40];
     char      (*ratio_md)[48];
-    char      (*ratio_console)[56];
 } LayoutText;
 
 /* Copies each of n geometries into `replicas` consecutive rows (row-major:
  * geometry, then replica); returns the number of rows. */
 static int layout_replicate(const LayoutRow *geoms, int n, int replicas, LayoutRow *rows)
 {
+    if (replicas < 1 || replicas > LAYOUT_MAX_REPLICAS) {
+        fprintf(stderr, "Internal error: %d layout replicas (1-%d)\n", replicas, LAYOUT_MAX_REPLICAS);
+        exit(1);
+    }
     for (int g = 0; g < n; g++)
         for (int r = 0; r < replicas; r++) {
             rows[g * replicas + r] = geoms[g];
@@ -3784,16 +3787,26 @@ static int layout_skip_reason(const LayoutRow *r, LayoutStatus status)
     }
 }
 
-/* Emits and validates a geometry's code into its replica-0 row. */
-static LayoutStatus layout_emit_row(LayoutRow *r, const size_t *sequential)
+/* Emits and validates a geometry's code into its replica-0 row, in its
+ * route's order or sequentially. */
+static LayoutStatus layout_emit_row(LayoutRow *r)
 {
     if (!r->spec.arch) return LAYOUT_UNSUPPORTED;
     LayoutStatus status = layout_geometry(&r->spec, &r->info);
     if (status != LAYOUT_OK) return status;
+    const size_t nodes = r->spec.nodes;
+    size_t *sequential = NULL;
+    if (!r->order) {
+        sequential = malloc((nodes ? nodes : 1) * sizeof *sequential);
+        if (!sequential) { perror("malloc"); exit(1); }
+        for (size_t i = 0; i < nodes; i++) sequential[i] = i;
+    }
     r->code = malloc(r->info.bytes);
     if (!r->code) { perror("malloc"); exit(1); }
-    return layout_emit(&r->spec, r->order ? r->order : sequential, r->code, r->info.bytes,
-                       &r->info);
+    status = layout_emit(&r->spec, r->order ? r->order : sequential, r->code, r->info.bytes,
+                         &r->info);
+    free(sequential);
+    return status;
 }
 
 /* Prepares every row of n (geometries × replicas, row-major): emits each
@@ -3804,15 +3817,9 @@ static void layout_prepare_all(LayoutRow *t, int n, int replicas,
                                const int *pa, const int *pb, int pairs)
 {
     const int geoms = n / replicas;
-    size_t max_nodes = 1;
-    for (int i = 0; i < n; i++)
-        if (t[i].spec.nodes > max_nodes) max_nodes = t[i].spec.nodes;
-    size_t *sequential = malloc(max_nodes * sizeof *sequential);
-    if (!sequential) { perror("malloc"); exit(1); }
-    for (size_t i = 0; i < max_nodes; i++) sequential[i] = i;
     for (int g = 0; g < geoms; g++) {
         LayoutRow *owner = &t[g * replicas];
-        const int skip = layout_skip_reason(owner, layout_emit_row(owner, sequential));
+        const int skip = layout_skip_reason(owner, layout_emit_row(owner));
         for (int r = 0; r < replicas; r++) {
             LayoutRow *x = &t[g * replicas + r];
             x->code = owner->code;
@@ -3820,7 +3827,6 @@ static void layout_prepare_all(LayoutRow *t, int n, int replicas,
             x->skip = skip;
         }
     }
-    free(sequential);
     for (int r = 0; r < replicas; r++)
         for (int g = 0; g < geoms; g++) {
             LayoutRow *x = &t[g * replicas + r];
@@ -3972,7 +3978,9 @@ static int layout_trials_agree(int variant)
 typedef struct {
     int    measured;
     int    with_cycles;
-    double median, min, max;
+    double median;
+    double min;
+    double max;
     const char *flag;
 } ReplicaSummary;
 
@@ -4027,7 +4035,11 @@ static void layout_curve(FILE *report, const LayoutRow *t, int n, int replicas,
         const ReplicaSummary s = layout_replica_summary(r, replicas);
         if (!s.measured) continue;
         char label[32];
-        char med[32], lo[32], hi[32], spread[32], units[32];
+        char med[32];
+        char lo[32];
+        char hi[32];
+        char spread[32];
+        char units[32];
         layout_label(label, sizeof label, r);
         if (s.with_cycles) {
             snprintf(med, sizeof med, "%.3f", s.median);
@@ -4340,7 +4352,6 @@ static void t7_params(const LayoutRow *r)
 
 static char t7_labels[T7_MAX_ROWS][40];
 static char t7_ratio_md[T7_MAX_GEOMS / 2][48];
-static char t7_ratio_console[T7_MAX_GEOMS / 2][56];
 
 static void run_test7(FILE *report)
 {
@@ -4358,7 +4369,7 @@ static void run_test7(FILE *report)
     };
     static const LayoutText text = {
         T7_TITLE, T7_DESC, "**Throughput by layout:**", "Kind", "site", "Sites",
-        t7_labels, t7_ratio_md, t7_ratio_console
+        t7_labels, t7_ratio_md
     };
     seed_test(7);   /* no random input; kept for the convention */
     const T7Profile *p = &t7_profiles[profile];
@@ -4366,8 +4377,10 @@ static void run_test7(FILE *report)
     LayoutRow *t = calloc(T7_MAX_ROWS, sizeof *t);
     int *pairs_of = calloc(2 * (T7_MAX_ROWS / 2 + T7_MAX_GEOMS / 2), sizeof *pairs_of);
     if (!geoms || !t || !pairs_of) { perror("calloc"); exit(1); }
-    int *ga = pairs_of, *gb = ga + T7_MAX_GEOMS / 2;
-    int *pa = gb + T7_MAX_GEOMS / 2, *pb = pa + T7_MAX_ROWS / 2;
+    int *ga = pairs_of;
+    int *gb = ga + T7_MAX_GEOMS / 2;
+    int *pa = gb + T7_MAX_GEOMS / 2;
+    int *pb = pa + T7_MAX_ROWS / 2;
     const int g = t7_rows(p, geoms);
     const int n = layout_replicate(geoms, g, p->replicas, t);
     const int pairs = layout_replica_pairs(ga, gb, t7_pairs(g, ga, gb), p->replicas, pa, pb);
@@ -4509,7 +4522,6 @@ static void t8_params(const LayoutRow *r)
 
 static char t8_labels[T8_MAX_ROWS][40];
 static char t8_ratio_md[T8_MAX_GEOMS / 2][48];
-static char t8_ratio_console[T8_MAX_GEOMS / 2][56];
 
 static void run_test8(FILE *report)
 {
@@ -4525,7 +4537,7 @@ static void run_test8(FILE *report)
     };
     static const LayoutText text = {
         T8_TITLE, T8_DESC, "**Working-set curve:**", "Order", "jump", "Jumps",
-        t8_labels, t8_ratio_md, t8_ratio_console
+        t8_labels, t8_ratio_md
     };
     seed_test(8);
     const T7Profile *p = &t8_profiles[profile];

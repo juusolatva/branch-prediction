@@ -296,6 +296,20 @@ class ReplicationTests(unittest.TestCase):
         with self.assertRaisesRegex(checker.Failure, message):
             checker.check_layout_replication(self.records, self.variants, test)
 
+    def test_relabelled_ratio(self):
+        pair = next(p for p in self.records if p['type'] == 'pair' and p['test'] == 7)
+        pair['ratio_label'] = 'N=64 S=64 P=0: taken vs jump'
+        self.reject_replication(7, 'geometry gives')
+
+    def test_interleaved_pairs(self):
+        trials = sorted((t for t in self.records if t['type'] == 'trial' and t['test'] == 8),
+                        key=lambda t: t['seq'])
+        x, y = trials[0]['pair'], next(t['pair'] for t in trials if t['pair'] != trials[0]['pair'])
+        last_x = max((t for t in trials if t['pair'] == x), key=lambda t: t['seq'])
+        last_y = max((t for t in trials if t['pair'] == y), key=lambda t: t['seq'])
+        last_x['seq'], last_y['seq'] = last_y['seq'], last_x['seq']
+        self.reject_replication(8, 'interleaved')
+
     def test_duplicated_entry(self):
         r0 = self.row('N= 64 S= 8 P= 0 taken r0')['params']['entry']
         self.row('N= 64 S= 8 P= 0 taken r1')['params']['entry'] = r0
