@@ -3394,9 +3394,16 @@ static size_t layout_site_length(int arch, int kind)
     return kind == LAYOUT_JUMP ? 5 : 6;
 }
 
+/* Site visited i-th: order[i], or i for sequential order (NULL). */
+static size_t layout_site(const size_t *order, size_t i)
+{
+    return order ? order[i] : i;
+}
+
 static LayoutStatus layout_check_order(const LayoutSpec *s, const size_t *order)
 {
-    if (!order || order[0] != 0) return LAYOUT_ORDER;
+    if (!order) return LAYOUT_OK;   /* sequential: valid for every kind */
+    if (order[0] != 0) return LAYOUT_ORDER;
     u8 *seen = calloc(s->nodes, 1);
     if (!seen) return LAYOUT_MEMORY;
     LayoutStatus status = LAYOUT_OK;
@@ -3446,6 +3453,7 @@ static LayoutStatus layout_emit_ends(const LayoutSpec *s, const LayoutInfo *g, u
     return status;
 }
 
+/* Emits a layout visiting its sites in `order` (NULL: sequential). */
 static LayoutStatus layout_emit(const LayoutSpec *s, const size_t *order,
                                 u8 *data, size_t capacity, LayoutInfo *info)
 {
@@ -3459,12 +3467,12 @@ static LayoutStatus layout_emit(const LayoutSpec *s, const size_t *order,
     else for (size_t i = 0; i < g.bytes; i += 4) layout_put32(data + i, 0xd503201fu);
     status = layout_emit_ends(s, &g, data);
     for (size_t i = 0; i < s->nodes && status == LAYOUT_OK; i++) {
-        const size_t at = g.nodes_offset + order[i] * s->spacing;
+        const size_t at = g.nodes_offset + layout_site(order, i) * s->spacing;
         if (s->kind == LAYOUT_FILL) {
             layout_fill_site(data, s->arch, at);
             continue;
         }
-        const size_t target = i + 1 == s->nodes ? g.tail : g.nodes_offset + order[i + 1] * s->spacing;
+        const size_t target = i + 1 == s->nodes ? g.tail : g.nodes_offset + layout_site(order, i + 1) * s->spacing;
         status = layout_branch(data, s->arch, at, target, s->kind);
     }
     if (status == LAYOUT_OK) *info = g;
@@ -3794,19 +3802,9 @@ static LayoutStatus layout_emit_row(LayoutRow *r)
     if (!r->spec.arch) return LAYOUT_UNSUPPORTED;
     LayoutStatus status = layout_geometry(&r->spec, &r->info);
     if (status != LAYOUT_OK) return status;
-    const size_t nodes = r->spec.nodes;
-    size_t *sequential = NULL;
-    if (!r->order) {
-        sequential = calloc(nodes ? nodes : 1, sizeof *sequential);
-        if (!sequential) { perror("calloc"); exit(1); }
-        for (size_t i = 0; i < nodes; i++) sequential[i] = i;
-    }
     r->code = malloc(r->info.bytes);
     if (!r->code) { perror("malloc"); exit(1); }
-    status = layout_emit(&r->spec, r->order ? r->order : sequential, r->code, r->info.bytes,
-                         &r->info);
-    free(sequential);
-    return status;
+    return layout_emit(&r->spec, r->order, r->code, r->info.bytes, &r->info);
 }
 
 /* Prepares every row of n (geometries × replicas, row-major): emits each

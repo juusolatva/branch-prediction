@@ -92,6 +92,14 @@ static void invalid_inputs(int arch)
     const size_t sequential[] = {0, 1, 2, 3};
     assert(layout_emit(&s, sequential, data, g.bytes, &g) == LAYOUT_OK);
     assert(layout_validate(&s, data, g.bytes) == LAYOUT_OK);
+    {   /* NULL order means sequential: the same bytes */
+        u8 *copy = malloc(g.bytes);
+        assert(copy);
+        memcpy(copy, data, g.bytes);
+        assert(layout_emit(&s, NULL, data, g.bytes, &g) == LAYOUT_OK);
+        assert(memcmp(copy, data, g.bytes) == 0);
+        free(copy);
+    }
     data[g.nodes_offset + 1] ^= 1;
     assert(layout_validate(&s, data, g.bytes) == LAYOUT_BYTES);
     assert(layout_emit(&s, sequential, data, g.bytes, &g) == LAYOUT_OK);
