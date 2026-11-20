@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Negative integrity checks using the retained example exports."""
+"""Negative integrity checks using the retained example exports (revisions 4-6
+and the revision-8 Tests 7-8 example)."""
 import copy
 import importlib.util
 from pathlib import Path
@@ -267,6 +268,111 @@ class WorkingSetTests(unittest.TestCase):
         self.records[0]['revision'] = 5
         with self.assertRaisesRegex(checker.Failure, 'revision 6'):
             checker.check_structure(self.records)
+
+
+class ReplicationTests(unittest.TestCase):
+    """Revision 8 replica rejections, on the quick-profile Tests 7-8 example."""
+
+    EXAMPLE = 'examples/ryzen-9600x-layouts-quick'
+
+    def setUp(self):
+        self.records = checker.load(ROOT / f'{self.EXAMPLE}.jsonl')
+        self.variants = {(v['test'], v['variant']): v for v in self.records if v['type'] == 'variant'}
+        self.text = (ROOT / f'{self.EXAMPLE}.md').read_text()
+
+    def row(self, label):
+        return next(v for v in self.variants.values() if v['label'] == label)
+
+    def test_example_passes(self):
+        checker.check_structure(self.records)
+        checker.check_pairs(self.records)
+        checker.check_t7_params(self.records, self.variants)
+        checker.check_t8_params(self.records, self.variants)
+        checker.check_layout_replication(self.records, self.variants, 7)
+        checker.check_layout_replication(self.records, self.variants, 8)
+        checker.check_report(self.records, self.variants, ROOT / f'{self.EXAMPLE}.md')
+
+    def reject_replication(self, test, message):
+        with self.assertRaisesRegex(checker.Failure, message):
+            checker.check_layout_replication(self.records, self.variants, test)
+
+    def test_relabelled_ratio(self):
+        pair = next(p for p in self.records if p['type'] == 'pair' and p['test'] == 7)
+        pair['ratio_label'] = 'N=64 S=64 P=0: taken vs jump'
+        self.reject_replication(7, 'geometry gives')
+
+    def test_interleaved_pairs(self):
+        trials = sorted((t for t in self.records if t['type'] == 'trial' and t['test'] == 8),
+                        key=lambda t: t['seq'])
+        x, y = trials[0]['pair'], next(t['pair'] for t in trials if t['pair'] != trials[0]['pair'])
+        last_x = max((t for t in trials if t['pair'] == x), key=lambda t: t['seq'])
+        last_y = max((t for t in trials if t['pair'] == y), key=lambda t: t['seq'])
+        last_x['seq'], last_y['seq'] = last_y['seq'], last_x['seq']
+        self.reject_replication(8, 'interleaved')
+
+    def test_duplicated_entry(self):
+        r0 = self.row('N= 64 S= 8 P= 0 taken r0')['params']['entry']
+        self.row('N= 64 S= 8 P= 0 taken r1')['params']['entry'] = r0
+        self.reject_replication(7, 'share an entry address')
+
+    def test_page_offset_differs(self):
+        self.row('N=4096 S=64 P= 0 permuted r1')['params']['entry'] += 64
+        self.reject_replication(8, 'differ in page offset')
+
+    def test_static_parameters_differ(self):
+        self.row('N= 64 S=64 P= 0 fill r1')['params']['cross64_sites'] += 1
+        self.reject_replication(7, 'static parameters')
+
+    def test_mapping_order_not_replica_major(self):
+        a = self.row('N= 64 S= 8 P= 0 jump r1')['params']
+        b = self.row('N= 64 S= 8 P= 0 taken r0')['params']
+        a['mapping_order'], b['mapping_order'] = b['mapping_order'], a['mapping_order']
+        self.reject_replication(7, 'mapping order')
+
+    def test_missing_replica(self):
+        missing = self.row('N=4096 S=64 P= 0 permuted r1')
+        self.records.remove(missing)
+        with self.assertRaisesRegex(checker.Failure, 'variant set'):
+            checker.check_structure(self.records)
+
+    def test_measurement_order(self):
+        # Swap the trial positions of the first two replica-0 pairs of Test 7.
+        trials = [t for t in self.records if t['type'] == 'trial' and t['test'] == 7]
+        first = sorted({t['pair'] for t in trials}, key=lambda p: min(t['seq'] for t in trials if t['pair'] == p))
+        a = sorted((t for t in trials if t['pair'] == first[0]), key=lambda t: t['seq'])
+        b = sorted((t for t in trials if t['pair'] == first[1]), key=lambda t: t['seq'])
+        for x, y in zip(a, b):
+            x['seq'], y['seq'] = y['seq'], x['seq']
+        self.reject_replication(7, 'alternating grid order')
+
+    def test_thresholds_in_meta(self):
+        self.records[0]['replica_spread_limit'] = 1.5
+        with self.assertRaisesRegex(checker.Failure, 'replica thresholds'):
+            checker.check_structure(self.records)
+
+    def reject_report(self, text, message):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'report.md'
+            path.write_text(text)
+            with self.assertRaisesRegex(checker.Failure, message):
+                checker.check_report(self.records, self.variants, path)
+
+    def test_changed_replica_summary_cell(self):
+        lines = self.text.split('\n')
+        i = next(k for k, line in enumerate(lines) if line.startswith('| N= 64 S=64 P= 0 jump | jump |'))
+        cols = lines[i].split('|')
+        cols[9] = ' 9.999 '   # Min
+        lines[i] = '|'.join(cols)
+        self.reject_report('\n'.join(lines), 'curve N= 64 S=64 P= 0 jump: Min')
+
+    def test_changed_ratio_median(self):
+        line = next(x for x in self.text.splitlines() if x.startswith('**N=64 S=64 P=0: taken vs jump:**'))
+        self.reject_report(self.text.replace(line, line.replace('× (median', '1× (median', 1)),
+                           'summary lines differ')
+
+    def test_replica_rows_are_listed(self):
+        line = next(x for x in self.text.splitlines() if x.startswith('| N= 64 S= 8 P= 0 fill r1 |'))
+        self.reject_report(self.text.replace(line + '\n', ''), 'report row labels differ')
 
 
 if __name__ == '__main__':

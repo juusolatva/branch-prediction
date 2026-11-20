@@ -70,7 +70,7 @@ expect 0 -t 3 --seed 7 --size 4K --reps 1
 expect 0 -t 3 --seed 0x1f --size 4K --reps 1
 expect 0 -t 3 --seed 010 --size 4K --reps 1
 expect 0 -t 1 --size 4K --reps 1 -o "$dir/rev.md"
-grep -q '^_Benchmark revision 7._$' "$dir/rev.md" || { echo "FAIL rev.md lacks the revision line"; fail=1; }
+grep -q '^_Benchmark revision 8._$' "$dir/rev.md" || { echo "FAIL rev.md lacks the revision line"; fail=1; }
 # Test 5 is opt-in; its grid comes from --profile, not --size.
 # Test 4 first: fake_perf.so fails the first and third counter reads, and its
 # four measurements absorb them, so every Test 5 row gets counts.
@@ -216,8 +216,9 @@ fi
 # shellcheck disable=SC2086
 expect 0 -t 4 -t 7 --profile quick $small -o "$dir/t7j.md" --json "$dir/t7.jsonl"
 export_ok "$dir/t7.jsonl" --report "$dir/t7j.md"
-awk '/^\*\*Throughput by layout:\*\*/ { table = 1 }
-     table && /^\| N= 64 S= 8 P= 0 jump \|/ && $(NF - 3) != "–" { $(NF - 3) = "9.999" }
+# Column 9 (split on "|") is the replica median of Cycles/site.
+awk -F'|' -v OFS='|' '/^\*\*Throughput by layout:\*\*/ { table = 1 }
+     table && /^\| N= 64 S= 8 P= 0 jump \|/ && $9 !~ /–/ { $9 = " 9.999 " }
      { print }' "$dir/t7j.md" > "$dir/t7bad.md"
 if cmp -s "$dir/t7j.md" "$dir/t7bad.md"; then
     echo "skip corrupted-throughput case: no cycle counter"
@@ -232,8 +233,8 @@ fi
 # shellcheck disable=SC2086
 expect 0 -t 4 -t 8 --profile quick $small -o "$dir/t8j.md" --json "$dir/t8.jsonl"
 export_ok "$dir/t8.jsonl" --report "$dir/t8j.md"
-awk '/^\*\*Working-set curve:\*\*/ { table = 1 }
-     table && /^\| N=4096 S=64 P= 0 permuted \|/ && $(NF - 3) != "–" { $(NF - 3) = "9.999" }
+awk -F'|' -v OFS='|' '/^\*\*Working-set curve:\*\*/ { table = 1 }
+     table && /^\| N=4096 S=64 P= 0 permuted \|/ && $9 !~ /–/ { $9 = " 9.999 " }
      { print }' "$dir/t8j.md" > "$dir/t8bad.md"
 if cmp -s "$dir/t8j.md" "$dir/t8bad.md"; then
     echo "skip corrupted-working-set case: no cycle counter"
