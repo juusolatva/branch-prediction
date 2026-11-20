@@ -57,7 +57,8 @@ case $granule in
     4096) default_pads="0 64 128 192 256 512 1024 2048 4032"; default_max=1000 ;;
     *) echo "GRANULE must be 64 or 4096: '$granule'" >&2; exit 1 ;;
 esac
-pads=$(printf "%s\n" "${PADS:-$default_pads}" | tr -s " \t\n" "   " | sed "s/^ //; s/ $//")   # one space between pads, so `seq` output works
+# One space between pads, so newline-separated lists such as seq's work.
+pads=$(printf '%s\n' "${PADS:-$default_pads}" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')
 max_placements=${MAX_PLACEMENTS:-$default_max}
 control=${CONTROL:-1}
 align=${ALIGN:-}
