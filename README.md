@@ -413,6 +413,8 @@ builds are not run.sh's, so only the comparison between pads counts.
 must be multiples of 64 (default 0, 64, 128, 192, 256, 512, 1024, 2048 and
 4032, all kept), every build must keep pad 0's line offsets, the placements
 are each kernel's offset within a 4 KiB page, and the control is pad 4096.
+A pad that repeats an earlier pad's page offsets (4224 after 128) is kept
+as a further control at another address.
 It tests effects that line alignment cannot remove, such as Haswell's Test 6
 `loop_exit` with its loop at a page start ([2026-11-19
 A/B](docs/placement-ab-2026-11-19/README.md)); on palvelin,
