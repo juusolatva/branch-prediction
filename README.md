@@ -811,3 +811,7 @@ Ryzen 5 9600X under WSL2).
   colouring, decoded-op cache, hypervisor paging). Agreeing replicas do
   not make a layout placement-independent, only independent of this
   variation; process-level variation still needs several runs.
+
+## License
+
+[MIT](LICENSE)
