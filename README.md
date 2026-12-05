@@ -1,7 +1,6 @@
-# branch-bench-private
+# branch-prediction
 
 [![CI](https://github.com/juusolatva/branch-bench-private/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/juusolatva/branch-bench-private/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 A more advanced benchmark for testing out gains from branch prediction or conversely losses from mispredictions.
 
