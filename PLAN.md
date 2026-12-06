@@ -103,7 +103,7 @@ Maintain a kernel descriptor containing a stable ID and revision, architecture/b
 
 ### 4.1 Controlled kernels and portability
 
-- Keep C99/POSIX support and the self-contained runtime in `branch_bench.c`. Use small internal helpers and descriptors rather than introducing a framework or runtime dependency.
+- Keep C99/POSIX support and a self-contained runtime. Use small internal helpers and descriptors rather than introducing a framework or runtime dependency.
 - Implement validated x86-64 and AArch64 kernels for tests whose branch structure must survive GCC and Clang. Keep complete hot loops in one assembly block when that is sufficient; account for repetition loops as well as inner loops.
 - Use correct read/write operands, early-clobber constraints when outputs are modified before other inputs are consumed, condition-code and memory clobbers, and ABI preservation. Keep setup and dispatch outside the measured inner loop.
 - Retain `noinline` boundaries and consume results outside measurement. Do not rely on `noinline` alone to prevent cloning, folding, or loop transformations.

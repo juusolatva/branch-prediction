@@ -16,6 +16,7 @@ on:
       - .github/scripts/layout_*
       - .github/scripts/check_layout.py
       - branch_bench.c
+      - src/**
 
 permissions:
   contents: read

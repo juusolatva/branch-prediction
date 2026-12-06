@@ -52,6 +52,11 @@ jobs:
       - name: Validate final-binary code manifest
         run: python3 .github/scripts/code_manifest_test.py ./branch_bench
 
+      # The checkout compared with its own commit must build byte-identical
+      # binaries: the build stays deterministic and the script keeps working.
+      - name: Code-generation identity script
+        run: .github/scripts/codegen_identity.sh --require-identical HEAD
+
       - name: Validate generated layout bytes, graphs and native ABI
         run: |
           if [ "$RUNNER_ARCH" = X64 ]; then BENCH_FLAGS="$BENCH_FLAGS $JCC_FLAGS"; fi
@@ -453,7 +458,7 @@ jobs:
       # instead of once per function name.
       - name: Coverage report
         run: >
-          gcovr --root . --filter 'branch_bench\.c$' --merge-lines
+          gcovr --root . --filter 'branch_bench\.c$' --filter 'src/.*\.c$' --merge-lines
           --sonarqube coverage.xml --print-summary --fail-under-line 80
 
       # Pull requests from forks get no secrets, and Dependabot's pull requests
