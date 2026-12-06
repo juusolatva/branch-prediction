@@ -40,6 +40,15 @@ class IntegrityTests(unittest.TestCase):
         self.records[0]['trials'] = 99
         self.reject_structure(self.records, 'trial indices')
 
+    def test_missing_kernel_backend(self):
+        for value in (None, 'avx'):
+            with self.subTest(value=value):
+                records = copy.deepcopy(self.records)
+                records[0]['kernel_backend'] = value
+                if value is None:
+                    del records[0]['kernel_backend']
+                self.reject_structure(records, 'kernel_backend')
+
     def test_missing_selected_test(self):
         self.reject_structure([r for r in self.records if r.get('test') != 6], 'selected tests')
 
