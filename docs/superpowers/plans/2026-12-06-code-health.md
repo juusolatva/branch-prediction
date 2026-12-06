@@ -4,7 +4,8 @@ Status: **in progress.** Decided on 2026-12-06: the single-file rule is
 dropped, AGENTS.md gets the CodeScene workflow, and Phases 0–2 come
 first, Phases 0 and 1 together in one pull request. Phases 3–5 are likely
 to follow and will be decided after Phase 2. Phases 0 and 1 were
-implemented on 2026-12-06 (see "Phase 1 result").
+implemented on 2026-12-06 (see "Phase 1 result", pull request #20), and
+Phase 2 on 2026-12-06 (see "Phase 2 result").
 
 ## Baseline (CodeScene, 2026-12-06)
 
@@ -172,6 +173,35 @@ Acceptance: `check_export_test.py` (negative fixtures with their
 specific `FAIL` messages), the smoke test's corrupted-report cases, and
 re-checking the committed `examples/*.jsonl` and a fresh `--hard` export
 with identical output. 1–2 PRs.
+
+### Phase 2 result (2026-12-06)
+
+`check_export.py` (1560 lines, CodeScene 2.66) is now a 14-line command
+line over the `.github/scripts/export_check/` package: `common`, `grids`,
+`structure`, `pairs`, `test5`, `test6`, `layouts`, `curves`, `tables`,
+`report`, `provenance` and `cli`. `check_structure` (cc 55),
+`check_report` (cc 45), `check_layout_replication`, `check_replica_curve`
+and the Tests 7–8 parameter checks were split into helpers that run the
+same checks in the same order. Named tuples (`LayoutGrid`, `Layout`,
+`RowSpec`, `Curve`) replace the 5–8-argument signatures, and the three
+copies of the curve-table reader are now one (`table_after()`).
+
+Behaviour is unchanged, measured as follows:
+
+- A golden corpus of 30 runs, every one byte-identical before and after:
+  the four committed examples, fresh default, `-n 1`, `--hard` (two
+  seeds), odd `--size`, C-kernel, standard Tests 7–8, faked-counter runs
+  (all, misses only, branches and cycles), `--kernel-counts`,
+  `--code-manifest`, `--same-results`/`--different-results` and the
+  argument errors.
+- 2,709 seeded mutants (export fields changed, report cells changed,
+  report lines dropped or repeated) over nine of those exports. Each one
+  gives the same exit code and final `ok`/`FAIL` line before and after,
+  including the 23 where the old checker raised an exception.
+- `check_export_test.py` (41 tests), `code_manifest_test.py` and
+  `smoke_test.sh` pass.
+
+CodeScene scores every module 10, and the pre-commit safeguard passes.
 
 ## Phase 3: function-level work in non-kernel C code (moves kernels)
 

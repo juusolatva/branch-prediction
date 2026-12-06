@@ -1,0 +1,207 @@
+"""Trials, pair summaries rebuilt from them, pair inputs and Test 2's bias."""
+from .common import (COST_MIN_MISSES_PER_PAIR, INPUT_TESTS, ORDER_MIN_ITEMS, T2_ROWS, Failure,
+                     by_type, check, close, ok, test_variants, valid_counts)
+
+
+def check_trial_counts(t, where):
+    """A trial that read its counters: scaled counts follow its raw counts
+    and scheduling times."""
+    enabled, running = t["enabled_ns"], t["running_ns"]
+    check(0 < running <= enabled, f"{where}: running {running} ns, enabled {enabled} ns")
+    for name, raw in t["raw_counts"].items():
+        scaled = t["counts"][name]
+        check((raw is None) == (scaled is None), f"{where}: {name} raw/scaled mismatch")
+        if raw is None:
+            continue
+        want = raw if running == enabled else int(float(raw) * (enabled / running))
+        check(abs(scaled - want) <= 1, f"{where}: {name} scaled {scaled}, raw {raw} gives {want}")
+
+
+def has_no_counts(t):
+    return (all(v is None for v in t["counts"].values()) and
+            all(v is None for v in t["raw_counts"].values()))
+
+
+def check_trials(records):
+    """Valid trials: scaled counts follow raw counts and scheduling times;
+    other trials have no counts at all."""
+    n = 0
+    results = {}
+    for t in by_type(records, "trial"):
+        where = f"trial seq {t['seq']}"
+        key = (t["test"], t["variant"])
+        result = int(t["result"])
+        check(key not in results or results[key] == result,
+              f"{where}: inconsistent result for variant {key}")
+        results[key] = result
+        if t["perf_status"] != "ok":
+            check(has_no_counts(t), f"{where}: status {t['perf_status']} but has counts")
+            continue
+        check_trial_counts(t, where)
+        n += 1
+    ok(f"{n} counted trials consistent with their raw counts and scheduling times")
+
+
+def matched_trials(pair, trials):
+    """The pair's (a, b) trials with equal trial indices, from index 0 on."""
+    mine = [t for t in trials if t["pair"] == pair["pair"]]
+    a = {t["trial"]: t for t in mine if t["variant"] == pair["a"]}
+    b = {t["trial"]: t for t in mine if t["variant"] == pair["b"]}
+    k = 0
+    while k in a and k in b:
+        yield a[k], b[k]
+        k += 1
+
+
+def cost_status(delta, open_names, valid):
+    """The effective cost's status and value, as pair_cost() decides it."""
+    if not valid or not {"cycles", "misses"} <= open_names:
+        return "unavailable", None
+    if delta["misses"] < COST_MIN_MISSES_PER_PAIR * valid:
+        return "inconclusive", None
+    return "resolved", delta["cycles"] / delta["misses"]
+
+
+def rebuild_pair(pair, trials):
+    """Pair summary from its trials: matched by trial index within the pair."""
+    pairs = valid = 0
+    ms_a = ms_b = 0.0
+    delta = {}
+    open_names = None
+    for ta, tb in matched_trials(pair, trials):
+        pairs += 1
+        ms_a += ta["time_ms"]
+        ms_b += tb["time_ms"]
+        ca, cb = valid_counts(ta), valid_counts(tb)
+        if ca is None or cb is None:
+            continue
+        valid += 1
+        names = set(ca) & set(cb)
+        open_names = names if open_names is None else open_names & names
+        for name in names:
+            delta[name] = delta.get(name, 0.0) + (float(cb[name]) - float(ca[name]))
+    open_names = open_names or set()
+    delta = {name: (delta[name] if name in open_names else None)
+             for name in pair["delta"]}
+    status, cost = cost_status(delta, open_names, valid)
+    slowdown = ms_b / ms_a if ms_a else None
+    return {"pairs": pairs, "valid": valid, "time_ms_a": ms_a, "time_ms_b": ms_b,
+            "slowdown": slowdown, "delta": delta, "effective_cost": cost,
+            "cost_status": status}
+
+
+def check_pairs(records):
+    trials = by_type(records, "trial")
+    pairs = by_type(records, "pair")
+    for p in pairs:
+        want = rebuild_pair(p, trials)
+        where = f"pair {p['pair']} (test {p['test']})"
+        for field in ("pairs", "valid", "cost_status"):
+            check(p[field] == want[field], f"{where}: {field} {p[field]}, rebuilt {want[field]}")
+        for field in ("time_ms_a", "time_ms_b", "slowdown", "effective_cost"):
+            check(close(p[field], want[field]), f"{where}: {field} {p[field]}, rebuilt {want[field]}")
+        for name, value in want["delta"].items():
+            check(close(p["delta"][name], value),
+                  f"{where}: delta {name} {p['delta'][name]}, rebuilt {value}")
+    ok(f"{len(pairs)} pair records rebuilt from {len(trials)} trials")
+
+
+def same_input_allowed(test, label, items):
+    """Test 3's single-target sequence is all zeros, so shuffling it cannot
+    change it; short inputs can be reordered into themselves."""
+    return (test == 3 and label.startswith("T= 1 ")) or items < ORDER_MIN_ITEMS
+
+
+def records_input(test, v):
+    """Whether a row must have an input record: a measured row of a test
+    that records inputs."""
+    return test in INPUT_TESTS and not (v.get("params") or {}).get("skipped")
+
+
+def check_inputs_recorded(variants):
+    """Every measured row of a test that records inputs has one."""
+    for (test, _), v in variants.items():
+        if records_input(test, v):
+            check(v["pass_items"] is not None and v["input_hash"] is not None,
+                  f"Test {test} {v['label']!r}: no input record")
+
+
+def check_pair_input(p, a, b):
+    """Both sides of a pair do the same work on inputs of the same size and
+    condition count; a kernel comparison sees one input, an order
+    comparison two."""
+    where = f"pair {p['pair']} (test {p['test']})"
+    check(a["work"] == b["work"], f"{where}: work {a['work']} vs {b['work']}")
+    for field in ("pass_items", "cond_true"):
+        if a[field] is not None and b[field] is not None:
+            check(a[field] == b[field], f"{where}: {field} {a[field]} vs {b[field]}")
+    if a["input_hash"] is not None and b["input_hash"] is not None:
+        check_input_hashes(p, a, b, where)
+
+
+def check_input_hashes(p, a, b, where):
+    """A kernel comparison sees one input, an order comparison two."""
+    if a["kernel"] != b["kernel"]:
+        check(a["input_hash"] == b["input_hash"],
+              f"{where}: {a['kernel']} and {b['kernel']} see different inputs")
+    elif not same_input_allowed(p["test"], a["label"], a["pass_items"]):
+        check(a["input_hash"] != b["input_hash"],
+              f"{where}: {a['label']!r} and {b['label']!r} have the same input")
+
+
+def check_pair_inputs(records, variants):
+    """Rows of the tests that record inputs have one, and every pair
+    compares matching inputs (check_pair_input())."""
+    check_inputs_recorded(variants)
+    pairs = by_type(records, "pair")
+    for p in pairs:
+        check_pair_input(p, variants[(p["test"], p["a"])], variants[(p["test"], p["b"])])
+    ok(f"{len(pairs)} pairs compare equal work and matching inputs")
+
+
+def bias_of(words, where):
+    try:
+        num, den = (int(x) for x in words[0].split("/"))
+    except ValueError:
+        raise Failure(f"{where}: label does not start with a bias")
+    return num, den
+
+
+def check_constant_row(v, value, where):
+    """A constant control: no ones, or every item one."""
+    want = 0 if value == "0" else v["pass_items"]
+    check(v["cond_true"] == want, f"{where}: cond_true {v['cond_true']}, want {want}")
+
+
+def check_bias_row(v, per_bias):
+    """One Test 2 row has exactly its bias's ones per pass, and a periodic
+    row's word has that bias; records its count in per_bias."""
+    where = f"Test 2 {v['label']!r}"
+    check(v["cond_true"] is not None and v["pass_items"] is not None, f"{where}: no input record")
+    words = v["label"].split()
+    check(len(words) >= 2, f"{where}: unexpected label")
+    if words[0] == "Constant":
+        check_constant_row(v, words[1], where)
+        return
+    num, den = bias_of(words, where)
+    check(v["cond_true"] * den == v["pass_items"] * num,
+          f"{where}: {v['cond_true']} of {v['pass_items']} is not {num}/{den}")
+    if words[1] == "periodic":
+        word = words[2]
+        check(word.count("1") * den == len(word) * num, f"{where}: word {word} is not {num}/{den}")
+    per_bias.setdefault(words[0], set()).add(v["cond_true"])
+
+
+def check_bias(variants):
+    """Test 2: each row has exactly its bias's ones per pass, a periodic
+    row's word has that bias, and one bias's three orders share one count."""
+    rows = test_variants(variants, 2)
+    if not rows:
+        return
+    check(len(rows) == T2_ROWS, f"Test 2: {len(rows)} rows, want {T2_ROWS}")
+    per_bias = {}
+    for v in rows.values():
+        check_bias_row(v, per_bias)
+    for bias, counts in per_bias.items():
+        check(len(counts) == 1, f"Test 2 bias {bias}: orders differ in ones per pass {sorted(counts)}")
+    ok(f"Test 2: {len(rows)} rows have their exact bias")
