@@ -33,7 +33,6 @@ static const T7Profile t8_profiles[] = {
     { T7_LIST(t8_n_std),   T7_LIST(t8_s_std),   T7_LIST(t7_p_quick), 1ULL << 24, 4 },
     { T7_LIST(t8_n_res),   T7_LIST(t7_s_all),   T7_LIST(t7_p_quick), 1ULL << 24, 4 },
 };
-#undef T7_LIST
 
 static int t8_count(const T7Profile *p)
 {
