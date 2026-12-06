@@ -165,7 +165,10 @@ static int cpuinfo_value(const char *key, char *buf, size_t n)
     return found;
 }
 
-/* 1 or 0 if /proc/cpuinfo's flags list has `flag`, -1 without a flags line. */
+/* 1 or 0 if /proc/cpuinfo's flags list has `flag`, -1 without a flags line.
+ * ARM has no flags line, and its Features line never lists "hypervisor", so
+ * reading Features there would turn "unknown" (-1, null in the export) into
+ * a false "not virtualized". */
 static int cpuinfo_has_flag(const char *flag)
 {
     char flags[4096];

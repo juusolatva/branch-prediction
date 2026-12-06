@@ -253,7 +253,7 @@ static void print_pair_cost(FILE *report, int pair)
                  s.delta[CTR_CYCLES], s.delta[CTR_MISSES], s.valid);
     } else {
         int n = snprintf(text, sizeof text, "%.1f cycles", cost);
-        if (s.valid < s.pairs && n > 0)
+        if (s.valid < s.pairs && n > 0 && (size_t)n < sizeof text)
             snprintf(text + n, sizeof text - (size_t)n, " (%d of %d pairs)", s.valid, s.pairs);
     }
     pair_info[pair].cost_shown = 1;
