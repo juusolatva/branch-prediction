@@ -9,6 +9,7 @@ from .grids import (expected_t5, expected_t6, expected_t7, expected_t8, layout_r
 T5_GRID_KEYS = ('N', 'L', 'blocks', 'exposure', 'family', 'group')
 T5_MIN_EXECS = {'quick': 1 << 16, 'standard': 1 << 22, 'research': 1 << 22}
 T5_POINT_BUDGET = {'quick': 1 << 24, 'standard': 1 << 27, 'research': 1 << 28}
+KERNEL_BACKENDS = ("asm-x86_64", "asm-aarch64", "c")
 RECORD_TYPES = ("meta", "test", "kernel", "variant", "trial", "pair")
 
 
@@ -39,6 +40,8 @@ def check_meta(records):
     check(meta.get("schema") == 2, f"schema {meta.get('schema')}, want 2")
     check(meta.get("revision") in REVISIONS, f"revision {meta.get('revision')}, want one of {REVISIONS}")
     check(meta.get("profile") in PROFILES, f"profile {meta.get('profile')!r}, want one of {PROFILES}")
+    check(meta.get("kernel_backend") in KERNEL_BACKENDS,
+          f"kernel_backend {meta.get('kernel_backend')!r}, want one of {KERNEL_BACKENDS}")
     check_replica_meta(meta)
     check(meta.get("results_ok") is True,
           "meta results_ok is not true: a kernel result differed from its reference")
