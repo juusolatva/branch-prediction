@@ -6,7 +6,7 @@ A more advanced benchmark for testing out gains from branch prediction or conver
 
 ## Repository history and development
 
-This repository continues the development of [branch-bench](https://github.com/juusolatva/branch-bench) (previously named `branch_bench`), which remains at version **1.0.0** as a complete and simpler benchmark. It was created from branch-bench and developed privately as `branch-bench-private` before it was renamed `branch-prediction` and made public. The code and documentation here describe development beyond branch-bench 1.0.0; benchmark revision numbers identify measurement protocols separately from release versions.
+This repository continues the development of [branch-bench](https://github.com/juusolatva/branch-bench) (previously named `branch_bench`), which remains at version **1.0.0** as a complete and simpler benchmark. It was created from `branch-bench` and developed privately as `branch-bench-private` before it was renamed `branch-prediction` and made public. The code and documentation here describe development beyond `branch-bench` 1.0.0; benchmark revision numbers identify measurement protocols separately from release versions.
 
 Serena has been removed from this repository because its token usage outweighed its benefits. Agent guidance is maintained in [AGENTS.md](AGENTS.md); development does not require Serena or its memories.
 
@@ -39,7 +39,7 @@ in the report and are excluded from the effective cost per miss and the cycle ra
 
 ## Prebuilt binaries
 
-The release workflow builds static Linux binaries for x86-64 and arm64 (aarch64), using the newest GCC release and the flags above. When published, they are available from this repository's [releases](https://github.com/juusolatva/branch-prediction/releases). branch-bench's 1.0.0 release is the older, simpler benchmark. Build from this checkout with `./run.sh` to run the current development code.
+The release workflow builds static Linux binaries for x86-64 and arm64 (aarch64), using the newest GCC release and the flags above. When published, they are available from this repository's [releases](https://github.com/juusolatva/branch-prediction/releases). `branch-bench`'s 1.0.0 release is the older, simpler benchmark. Build from this checkout with `./run.sh` to run the current development code.
 
 Being static, the binaries run on any Linux of that architecture, including musl systems such as OpenWrt. The banner shows the compiler, flags and release tag. Download the one for your machine (`uname -m`) and its `.sha256` file, then:
 
