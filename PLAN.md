@@ -1,6 +1,6 @@
 # Plan for improving branch-bench
 
-Repository context: this roadmap continues in `branch-bench-private`, created from `branch-bench` (previously `branch_bench`) for private development. The public `branch-bench` repository remains at version 1.0.0. The release stages below concern continued development here.
+Repository context: this roadmap continues in `branch-prediction` (developed privately as `branch-bench-private` before it was renamed and made public), created from `branch-bench` (previously `branch_bench`). The `branch-bench` repository remains at version 1.0.0. The release stages below concern continued development here.
 
 Status (2026-11-05): historical roadmap with Stages 1–3 shipped in benchmark
 revision 4. Stage 4's development-only layout foundation is complete, including native
