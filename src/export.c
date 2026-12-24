@@ -87,7 +87,8 @@ static void json_string_or_null(FILE *f, const char *s)
 static void json_digest_env(FILE *f, const char *name)
 {
     const char *s = getenv(name);
-    if (!s || strlen(s) != 64 || strspn(s, "0123456789abcdef") != 64) {
+    const size_t len = s ? strlen(s) : 0;
+    if (len != 64 || strspn(s, "0123456789abcdef") != len) {
         fputs("null", f);
         return;
     }
@@ -136,7 +137,20 @@ static int sysfs_line(const char *path, char *buf, size_t n)
     return len > 0;
 }
 
-/* Value of the first /proc/cpuinfo line whose key is exactly `key`. */
+#ifdef __linux__
+/* The value of a /proc/cpuinfo line whose key is exactly `key`, else NULL. */
+static const char *cpuinfo_line_value(const char *line, const char *key)
+{
+    const size_t klen = strlen(key);
+    if (strncmp(line, key, klen) != 0) return NULL;
+    const char *colon = line + klen + strspn(line + klen, " \t");
+    if (*colon != ':') return NULL;
+    return colon + 1 + strspn(colon + 1, " \t");
+}
+#endif
+
+/* Value of the first /proc/cpuinfo line whose key is exactly `key` and
+ * whose value is not empty; 0 without one. */
 static int cpuinfo_value(const char *key, char *buf, size_t n)
 {
     int found = 0;
@@ -144,19 +158,11 @@ static int cpuinfo_value(const char *key, char *buf, size_t n)
     FILE *f = fopen("/proc/cpuinfo", "r");
     if (!f) return 0;
     char line[4096];   /* x86 flags lines pass 1 KB on recent CPUs */
-    const size_t klen = strlen(key);
-    while (fgets(line, sizeof line, f)) {
-        const char *colon = strchr(line, ':');
-        if (!colon || strncmp(line, key, klen) != 0 ||
-            strspn(line + klen, " \t") != (size_t)(colon - line) - klen)
-            continue;
-        const char *v = colon + 1 + strspn(colon + 1, " \t");
-        const int len = (int)strcspn(v, "\r\n");
-        if (len > 0) {
-            snprintf(buf, n, "%.*s", len, v);
-            found = 1;
-            break;
-        }
+    while (!found && fgets(line, sizeof line, f)) {
+        const char *v = cpuinfo_line_value(line, key);
+        const int len = v ? (int)strcspn(v, "\r\n") : 0;
+        if (len) snprintf(buf, n, "%.*s", len, v);
+        found = len > 0;
     }
     fclose(f);
 #else
@@ -205,21 +211,26 @@ static void write_counters_meta(FILE *f)
     fputs("]", f);
 }
 
-static void write_tests_meta(FILE *f)
+static void write_test_seeds(FILE *f)
 {
+    const char *sep = "";
     fputs(",\"test_seeds\":{", f);
-    int first = 1;
     for (int n = 1; n <= NUM_TESTS; n++) {
         if (!test_selected(n)) continue;
-        fprintf(f, "%s\"%d\":%" PRIu64, first ? "" : ",", n, test_seed(n, 0, 0));
-        first = 0;
+        fprintf(f, "%s\"%d\":%" PRIu64, sep, n, test_seed(n, 0, 0));
+        sep = ",";
     }
-    fputs("},\"tests\":[", f);
-    first = 1;
+    fputs("}", f);
+}
+
+static void write_test_list(FILE *f)
+{
+    const char *sep = "";
+    fputs(",\"tests\":[", f);
     for (int n = 1; n <= NUM_TESTS; n++) {
         if (!test_selected(n)) continue;
-        fprintf(f, "%s%d", first ? "" : ",", n);
-        first = 0;
+        fprintf(f, "%s%d", sep, n);
+        sep = ",";
     }
     fputs("]", f);
 }
@@ -303,7 +314,8 @@ static void write_meta(FILE *f)
             REPLICA_SPREAD_LIMIT, REPLICA_RANGE_LIMIT);
     fprintf(f, ",\"t5_min_execs\":%" PRIu64 ",\"t5_point_budget\":%" PRIu64,
             t5_profiles[profile].min_execs, t5_profiles[profile].budget);
-    write_tests_meta(f);
+    write_test_seeds(f);
+    write_test_list(f);
     fprintf(f, ",\"profile\":\"%s\"", profile_names[profile]);
     fprintf(f, ",\"size\":%zu,\"reps\":%u,\"trials\":%d,\"training_runs\":%d,"
                "\"schedule\":\"AB/BA\"", size, reps, trial_count(), TRAIN_RUNS);
@@ -377,45 +389,54 @@ static void write_params(FILE *f, const VariantInfo *v)
     fputc('}', f);
 }
 
+/* Test 5's stream statistics in site order, or null without any. */
+static void write_site_stats(FILE *f, const VariantInfo *v)
+{
+    if (!v->n_sites) {
+        fputs("null", f);
+        return;
+    }
+    fputc('[', f);
+    for (unsigned site = 0; site < v->n_sites; site++)
+        fprintf(f, "%s{\"ones\":%u,\"period\":%u}", site ? "," : "",
+                v->site_ones[site], v->site_period[site]);
+    fputc(']', f);
+}
+
+static void write_variant(FILE *f, const VariantInfo *v)
+{
+    if (!v->label) {   /* input logged, but no row was emitted */
+        fprintf(stderr, "Internal error: test %d variant %d has an input but no row\n",
+                v->test, v->variant);
+        exit(1);
+    }
+    char label[128];
+    char kernel[64];
+    collapse_spaces(v->label, label, sizeof label);
+    variant_kernel(v->test, v->variant, kernel, sizeof kernel);
+    fprintf(f, "{\"type\":\"variant\",\"test\":%d,\"variant\":%d,\"label\":", v->test, v->variant);
+    json_string(f, label);
+    fputs(",\"kernel\":", f);
+    json_string_or_null(f, kernel);
+    fprintf(f, ",\"work\":%" PRIu64 ",\"unit\":", v->work.count);
+    json_string(f, v->work.unit);
+    fputs(",\"pass_items\":", f);
+    json_int(f, v->has_input, (long long)v->input.pass_items);
+    fputs(",\"cond_true\":", f);
+    json_int(f, v->input.has_cond, (long long)v->input.cond_true);
+    fputs(",\"input_hash\":", f);
+    if (v->has_input) fprintf(f, "%" PRIu64, v->input.hash);
+    else fputs("null", f);
+    fputs(",\"params\":", f);
+    write_params(f, v);
+    fputs(",\"site_stats\":", f);
+    write_site_stats(f, v);
+    fputs("}\n", f);
+}
+
 static void write_variants(FILE *f)
 {
-    for (int i = 0; i < variant_count; i++) {
-        const VariantInfo *v = &variant_info[i];
-        if (!v->label) {   /* input logged, but no row was emitted */
-            fprintf(stderr, "Internal error: test %d variant %d has an input but no row\n",
-                    v->test, v->variant);
-            exit(1);
-        }
-        char label[128];
-        char kernel[64];
-        collapse_spaces(v->label, label, sizeof label);
-        variant_kernel(v->test, v->variant, kernel, sizeof kernel);
-        fprintf(f, "{\"type\":\"variant\",\"test\":%d,\"variant\":%d,\"label\":", v->test, v->variant);
-        json_string(f, label);
-        fputs(",\"kernel\":", f);
-        json_string_or_null(f, kernel);
-        fprintf(f, ",\"work\":%" PRIu64 ",\"unit\":", v->work.count);
-        json_string(f, v->work.unit);
-        fputs(",\"pass_items\":", f);
-        json_int(f, v->has_input, (long long)v->pass_items);
-        fputs(",\"cond_true\":", f);
-        json_int(f, v->has_cond, (long long)v->cond_true);
-        fputs(",\"input_hash\":", f);
-        if (v->has_input) fprintf(f, "%" PRIu64, v->input_hash);
-        else fputs("null", f);
-        fputs(",\"params\":", f);
-        write_params(f, v);
-        fputs(",\"site_stats\":", f);
-        if (!v->n_sites) fputs("null", f);
-        else {
-            fputc('[', f);
-            for (unsigned site = 0; site < v->n_sites; site++)
-                fprintf(f, "%s{\"ones\":%u,\"period\":%u}", site ? "," : "",
-                        v->site_ones[site], v->site_period[site]);
-            fputc(']', f);
-        }
-        fputs("}\n", f);
-    }
+    for (size_t i = 0; i < variant_count; i++) write_variant(f, &variant_info[i]);
 }
 
 /* {"branches":…,"misses":…,"cycles":…} from a trial's counts or raw counts. */

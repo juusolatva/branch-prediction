@@ -43,8 +43,7 @@ static int t8_count(const T7Profile *p)
  * shuffled (Fisher-Yates, rng_below) from test_seed(8, N << 8 | S, 0). */
 static size_t *t8_route(size_t nodes, size_t spacing)
 {
-    size_t *order = malloc(nodes * sizeof *order);
-    if (!order) { perror("malloc"); exit(1); }
+    size_t *order = xmalloc(nodes * sizeof *order);
     for (size_t i = 0; i < nodes; i++) order[i] = i;
     rng_state = test_seed(8, (unsigned)(nodes << 8 | spacing), 0);
     for (size_t i = nodes - 1; i > 1; i--) {
@@ -76,6 +75,16 @@ static int t8_rows(const T7Profile *p, LayoutRow *rows, int with_routes)
         if (with_routes && k % 2) r->order = t8_route(r->spec.nodes, r->spec.spacing);
     }
     return n;
+}
+
+/* Test 8's pairs: sequential → permuted of each (N, S). */
+static void t8_pairs(int n, LayoutPairs *p)
+{
+    p->n = 0;
+    for (int k = 0; k + 1 < n; k += 2) {
+        p->a[p->n] = k;
+        p->b[p->n++] = k + 1;
+    }
 }
 
 /* Sum of jump distances along the route and how many jumps change 4 KiB
@@ -110,7 +119,7 @@ static void t8_params(const LayoutRow *r)
         u64 pages = 0;
         t8_route_stats(r, &distance, &pages);
         const long page = sysconf(_SC_PAGESIZE);
-        if (r->skip == LAYOUT_MEASURED) log_input(v, r->code, r->info.bytes, 0, 0);
+        if (r->skip == LAYOUT_MEASURED) log_input(v, r->code, r->info.bytes);
         log_param(v, "code_bytes", r->info.bytes);
         log_param(v, "mapped_bytes", r->map.extent);
         log_param(v, "page_size", page > 0 ? (u64)page : 0);
@@ -144,30 +153,26 @@ static void run_test8(FILE *report)
     };
     seed_test(8);
     const T7Profile *p = &t8_profiles[profile];
-    LayoutRow *geoms = calloc(T8_MAX_GEOMS, sizeof *geoms);
-    LayoutRow *t = calloc(T8_MAX_ROWS, sizeof *t);
+    LayoutRow *geoms = xcalloc(T8_MAX_GEOMS, sizeof *geoms);
+    LayoutRow *t = xcalloc(T8_MAX_ROWS, sizeof *t);
     int ga[T8_MAX_GEOMS / 2] = { 0 };
     int gb[T8_MAX_GEOMS / 2] = { 0 };
     int pa[T8_MAX_ROWS / 2] = { 0 };
     int pb[T8_MAX_ROWS / 2] = { 0 };
-    if (!geoms || !t) { perror("calloc"); exit(1); }
+    LayoutPairs geom_pairs = { ga, gb, 0 };
+    LayoutPairs pairs = { pa, pb, 0 };
     const int g = t8_rows(p, geoms, 1);
-    int geom_pairs = 0;
-    for (int k = 0; k + 1 < g; k += 2) {
-        ga[geom_pairs] = k;
-        gb[geom_pairs++] = k + 1;
-    }
     const int n = layout_replicate(geoms, g, p->replicas, t);
-    const int pairs = layout_replica_pairs(ga, gb, geom_pairs, p->replicas, pa, pb);
-    layout_prepare_all(t, n, p->replicas, pa, pb, pairs);
-    int measured = 0;
-    for (int i = 0; i < n; i++) measured += t[i].skip == LAYOUT_MEASURED;
+    t8_pairs(g, &geom_pairs);
+    layout_replica_pairs(&geom_pairs, p->replicas, &pairs);
+    layout_prepare_all(t, n, p->replicas, &pairs);
+    const int measured = layout_count_measured(t, n);
     printf("TEST 8 — Taken-Branch Working Set  (%s profile: %d rows, %d layouts × %d replicas, %d "
            "measured, %" PRIu64 " jump executions per row)\n", profile_names[profile], n, g,
            p->replicas, measured, p->budget);
     printf("  %s\n\n", T8_DESC);
-    const LayoutTest lt = { t, n, p->replicas, pa, pb, pairs, t8_params, notes, T5_LEN(notes) };
-    layout_run(report, &lt, &text);
+    const LayoutTest lt = { t, n, p->replicas, &pairs, t8_params, &text, notes, T5_LEN(notes) };
+    layout_run(report, &lt);
     free(geoms);
     free(t);
 }

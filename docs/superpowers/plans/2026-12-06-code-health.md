@@ -2,10 +2,10 @@
 
 Status: **in progress.** Decided on 2026-12-06: the single-file rule is
 dropped, AGENTS.md gets the CodeScene workflow, and Phases 0–2 come
-first, Phases 0 and 1 together in one pull request. Phases 3–5 are likely
-to follow and will be decided after Phase 2. Phases 0 and 1 were
-implemented on 2026-12-06 (see "Phase 1 result", pull request #20), and
-Phase 2 on 2026-12-06 (see "Phase 2 result").
+first, Phases 0 and 1 together in one pull request. Phases 0 and 1 were
+implemented on 2026-12-06 (see "Phase 1 result", pull request #20),
+Phase 2 on 2026-12-06 (see "Phase 2 result"), and Phases 3 and 5 on
+2026-12-24 (see "Phases 3 and 5 result"). Phase 4 is open.
 
 ## Baseline (CodeScene, 2026-12-06)
 
@@ -242,6 +242,58 @@ identical with numbers masked; `check_export.py` passes on the new
 export; no CodeScene decline on any touched fragment
 (`pre_commit_code_health_safeguard` / `analyze_change_set`); SonarQube
 gate green.
+
+### Phases 3 and 5 result (2026-12-24)
+
+Every file of `src/` and `.github/scripts/` that CodeScene scores is now
+at 10, except `test6.c` at 9.38: its one finding is the accepted duplicate
+of the asm kernels `loop_exit`/`loop_exit_body2`.
+
+| File | Before | After | | File | Before | After |
+|---|---:|---:|---|---|---:|---:|
+| `layout_emit.c` | 4.2 | 10 | | `perf.c` | 9.23 | 10 |
+| `test5.c` | 7.26 | 10 | | `test3.c` | 9.61 | 10 |
+| `cli.c` | 7.29 | 10 | | `test7.c` | 9.68 | 10 |
+| `measure.c` | 7.61 | 10 | | `placement_ab.py` | 6.69 | 10 |
+| `report.c` | 7.67 | 10 | | `perf_test.c` | 6.93 | 10 |
+| `main.c` | 7.79 | 10 | | `layout_test.c` | 7.64 | 10 |
+| `layout_rows.c` | 7.8 | 10 | | `fake_perf.c` | 7.75 | 10 |
+| `test5_input.c` | 8.17 | 10 | | `code_manifest.py` | 7.88 | 10 |
+| `export.c` | 8.41 | 10 | | `check_layout.py` | 7.93 | 10 |
+| `test2.c` | 8.67 | 10 | | `check_export_test.py` | 8.28 | 10 |
+| `test6.c` | 9.02 | 9.38 | | | | |
+
+What replaced the long argument lists: `RowTable`, `TrialId`, `InputInfo`,
+`T5Grid`/`T5Table`, `LayoutBranch`/`LayoutBuffer`/`LayoutPairs`. Options
+are a table. `src/alloc.c` holds the checked allocators, and
+`perf_test_workloads.c` the Tests 5–8 part of `perf_test.c`. The numbering
+of `t5_number()` and `layout_number()` was simplified in place, not shared,
+because their row types differ.
+
+Kernels (`codegen_identity.sh main`, x86-64 GCC with run.sh's flags): the
+instructions are identical. All 76 symbols moved, and one has a new
+64-byte line offset: `loop_exit`'s entry, `0x4062a0` (+32) to `0x405d00`
+(+0). Its loop stays on its 64-byte boundary, but at another absolute
+address, which can change Haswell's Test 6 curve. Clang's kernel
+instructions are identical too, and AArch64's differ only in the data
+address `dispatch_indexed` loads (`add …, #lo12`).
+
+Moving `len` into a struct made GCC add a zero-length check to
+`dispatch_indexed()`: it had known from the caller that `len` is not 0.
+`measure_targets()` therefore keeps `len` as an argument.
+
+Behaviour was compared with `main` as follows:
+
+- Console output, stderr, exit status, report and export of 78 runs, with
+  a deterministic clock and faked counters: byte-identical, both with the
+  full work budgets and with reduced ones. They cover the assembly,
+  C-kernel and non-Linux builds.
+- `layout_test`'s 85 dumps per architecture: byte-identical.
+- `check_layout.py` on 720 corrupted layouts: the same verdict and message,
+  but for two where the old script raised a `KeyError` and the new one
+  reports `fill site is not a nop`.
+- `placement_ab.py`: 33 cases over every command, verdict and error,
+  including `analysis.json`: byte-identical.
 
 ## Phase 4 (optional, changes what is measured): isolate the kernels
 

@@ -62,6 +62,7 @@
  * kernels land in .text, and kernel placement can change timings (see
  * AGENTS.md), so reordering or splitting parts moves the kernels. */
 #include "src/config.c"
+#include "src/alloc.c"
 #include "src/perf.c"
 #include "src/measure.c"
 #include "src/rng.c"

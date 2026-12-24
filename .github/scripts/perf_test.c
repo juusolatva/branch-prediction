@@ -20,16 +20,9 @@ static int layout_fail_now(int kind)
     if (layout_fail_kind != kind || layout_fail_after < 0) return 0;
     return layout_fail_after-- == 0;
 }
-static void *perf_test_mmap(void *a, size_t n, int prot, int flags, int fd, off_t off)
-{
-    return layout_fail_now(1) ? MAP_FAILED : mmap(a, n, prot, flags, fd, off);
-}
-static int perf_test_mprotect(void *a, size_t n, int prot)
-{
-    return layout_fail_now(2) ? -1 : mprotect(a, n, prot);
-}
-#  define LAYOUT_MMAP perf_test_mmap
-#  define LAYOUT_MPROTECT perf_test_mprotect
+#  define LAYOUT_MMAP(a, n, prot, flags, fd, off) \
+    (layout_fail_now(1) ? MAP_FAILED : mmap(a, n, prot, flags, fd, off))
+#  define LAYOUT_MPROTECT(a, n, prot) (layout_fail_now(2) ? -1 : mprotect(a, n, prot))
 #  define LAYOUT_MUNMAP munmap
 #endif
 #undef _DEFAULT_SOURCE
@@ -75,12 +68,38 @@ static void sample(u64 enabled, u64 running, u64 value)
     for (int c = 0; c < CTR_COUNT; c++) s[3 + c] = value;
 }
 
+/* Forgets every sample and injected failure. */
+static void reset_samples(void)
+{
+    sample_count = 0;
+    sample_next = 0;
+    ioctl_failure = 0;
+}
+
+/* Reads a whole temporary file into buf as a string and closes it. */
+static void take_text(FILE *f, char *buf, size_t bufsz)
+{
+    memset(buf, 0, bufsz);
+    rewind(f);
+    const size_t n = fread(buf, 1, bufsz - 1, f);
+    assert(n < bufsz);
+    assert(!ferror(f));
+    assert(fclose(f) == 0);
+}
+
+static FILE *temporary(void)
+{
+    FILE *f = tmpfile();
+    assert(f);
+    return f;
+}
+
 /* Logs ra and rb as trial 0 of a new pair of variants a and b. */
 static int log_pair(int a, int b, const Result *ra, const Result *rb)
 {
     const int p = new_pair(a, b);
-    log_trial(a, p, 0, "x", ra);
-    log_trial(b, p, 0, "x", rb);
+    log_trial(&(TrialId){ a, p, 0 }, "x", ra);
+    log_trial(&(TrialId){ b, p, 0 }, "x", rb);
     return p;
 }
 
@@ -100,59 +119,67 @@ static void invalid_reporting(Result good)
     bad.counts[CTR_CYCLES] = 1000; /* Invalid data must never affect clock. */
     good.counts[CTR_CYCLES] = 50000;
     good.counts[CTR_MISSES] = 5000;
-    FILE *f = tmpfile();
-    assert(f);
+    FILE *f = temporary();
     reset_log(1);
     print_pair_cost(f, log_pair(0, 1, &bad, &good));
     assert(ftell(f) == 0);
     const Work work = {100, "elem"};
     const ReportRow rows[] = {{"invalid", bad, NULL}, {"valid", good, NULL}};
-    report_table(f, "test", NULL, rows, 2, &work);
-    rewind(f);
-    char output[2048] = {0};
-    assert(fread(output, 1, sizeof(output) - 1, f) > 0);
+    const RowTable table = { "test", NULL, rows, 2, &work };
+    report_table(f, &table);
+    char output[2048];
+    take_text(f, output, sizeof output);
     assert(strstr(output, "| invalid | 1.0 | – | – | – | – | – |"));
     assert(strstr(output, "| valid |"));
-    assert(fclose(f) == 0);
     account_clock(&bad);
     assert(clock_cycles_sum == 0 && clock_ms_sum == 0);
     puts("ok   invalid counters excluded from report, miss cost and clock");
 }
 
+/* One way a measurement can fail: an ioctl that fails, or one of the two
+ * samples (0: the baseline) returning `size` bytes, with `value` written
+ * into its header field `field` unless that is -1. */
+typedef struct {
+    int           status;   /* what perf_stop() must report */
+    unsigned long ioctl;
+    int           sample;
+    ssize_t       size;
+    int           field;    /* 0: group size, 1: time enabled, 2: time running */
+    u64           value;
+} FailedRead;
+
+static void check_failed_read(const FailedRead *c)
+{
+    reset_samples();
+    sample(100, 50, 0);
+    sample(200, 150, 100);
+    ioctl_failure = c->ioctl;
+    sample_sizes[c->sample] = c->size;
+    if (c->field >= 0) samples[c->sample][c->field] = c->value;
+    Result r = {0};
+    r.perf_status = PERF_OK; /* failure must also invalidate a reused result */
+    perf_start();
+    perf_stop(&r);
+    assert(r.perf_status == c->status);
+}
+
 static void failed_measurements(void)
 {
-    static const int expected[9] = {
-        PERF_START_FAILED, PERF_READ_FAILED, PERF_READ_FAILED, PERF_NOT_SCHEDULED,
-        PERF_READ_FAILED, PERF_START_FAILED, PERF_START_FAILED, PERF_STOP_FAILED,
-        PERF_TIMES_INVALID,
+    enum { FULL = sizeof samples[0], SHORT = FULL - sizeof(u64) };
+    static const FailedRead failures[] = {
+        { PERF_START_FAILED,  0, 0, SHORT, -1, 0 },
+        { PERF_READ_FAILED,   0, 1, SHORT, -1, 0 },
+        { PERF_READ_FAILED,   0, 1, -1,    -1, 0 },
+        { PERF_NOT_SCHEDULED, 0, 1, FULL,   2, 50 },   /* this trial never ran */
+        { PERF_READ_FAILED,   0, 1, FULL,   0, 0 },    /* wrong group size */
+        { PERF_START_FAILED,  PERF_EVENT_IOC_RESET,   0, FULL, -1, 0 },
+        { PERF_START_FAILED,  PERF_EVENT_IOC_ENABLE,  0, FULL, -1, 0 },
+        { PERF_STOP_FAILED,   PERF_EVENT_IOC_DISABLE, 0, FULL, -1, 0 },
+        { PERF_TIMES_INVALID, 0, 1, FULL,   1, 99 },   /* cumulative time went back */
     };
-    for (int scenario = 0; scenario < 9; scenario++) {
-        sample_count = 0;
-        sample_next = 0;
-        ioctl_failure = 0;
-        sample(100, 50, 0);
-        sample(200, 150, 100);
-        switch (scenario) {
-        case 0: sample_sizes[0] -= sizeof(u64); break; /* baseline short read */
-        case 1: sample_sizes[1] -= sizeof(u64); break; /* final short read */
-        case 2: sample_sizes[1] = -1; break;
-        case 3: samples[1][2] = 50; break; /* this trial never ran */
-        case 4: samples[1][0] = 0; break;  /* wrong group size */
-        case 5: ioctl_failure = PERF_EVENT_IOC_RESET; break;
-        case 6: ioctl_failure = PERF_EVENT_IOC_ENABLE; break;
-        case 7: ioctl_failure = PERF_EVENT_IOC_DISABLE; break;
-        case 8: samples[1][1] = 99; break; /* invalid cumulative times */
-        }
-        Result r = {0};
-        r.perf_status = PERF_OK; /* failure must also invalidate a reused result */
-        perf_start();
-        perf_stop(&r);
-        assert(r.perf_status == expected[scenario]);
-    }
+    for (size_t i = 0; i < sizeof failures / sizeof failures[0]; i++) check_failed_read(&failures[i]);
     /* Later measurements recover. Successfully read zero counts are valid. */
-    ioctl_failure = 0;
-    sample_count = 0;
-    sample_next = 0;
+    reset_samples();
     sample(200, 150, 0);
     sample(300, 250, 0);
     Result zero = {0};
@@ -166,8 +193,6 @@ static void failed_measurements(void)
     puts("ok   failed reads, unscheduled trials, ioctl errors and recovery");
 }
 
-/* On ARM a counter can open only as its raw PMU event; the banner and report
- * must say which ones did. */
 /* True if the file, read from its start, has a line equal to want. */
 static int has_line(FILE *f, const char *want)
 {
@@ -178,6 +203,25 @@ static int has_line(FILE *f, const char *want)
     return 0;
 }
 
+/* print_banner() writes to stdout: points stdout at a file meanwhile. */
+static FILE *captured_banner(void)
+{
+    FILE *banner = temporary();
+    fflush(stdout);
+    const int saved = dup(STDOUT_FILENO);
+    assert(saved >= 0);
+    const int redirected = dup2(fileno(banner), STDOUT_FILENO) >= 0;
+    assert(redirected);
+    print_banner("");
+    fflush(stdout);
+    const int restored = dup2(saved, STDOUT_FILENO) >= 0;
+    close(saved);
+    assert(restored);
+    return banner;
+}
+
+/* On ARM a counter can open only as its raw PMU event; the banner and report
+ * must say which ones did. */
 static void raw_event_reporting(void)
 {
     perf_raw_mask = (1u << CTR_BRANCHES) | (1u << CTR_CYCLES);
@@ -185,25 +229,13 @@ static void raw_event_reporting(void)
     raw_events_list(list, sizeof list);
     assert(strcmp(list, "branches (0x12), cycles (0x11)") == 0);
 
-    FILE *report = tmpfile();
-    assert(report);
+    FILE *report = temporary();
     write_report_header(report, "");
     assert(has_line(report, "_Raw ARM PMU events (generic events failed): "
                             "branches (0x12), cycles (0x11)_\n"));
     fclose(report);
 
-    /* print_banner() writes to stdout: point stdout at a file meanwhile. */
-    FILE *banner = tmpfile();
-    assert(banner);
-    fflush(stdout);
-    int saved = dup(STDOUT_FILENO);
-    int redirected = saved >= 0 && dup2(fileno(banner), STDOUT_FILENO) >= 0;
-    assert(redirected);
-    print_banner("");
-    fflush(stdout);
-    int restored = dup2(saved, STDOUT_FILENO) >= 0;
-    close(saved);
-    assert(restored);
+    FILE *banner = captured_banner();
     assert(has_line(banner, "  Raw PMU events:  branches (0x12), cycles (0x11) "
                             "(generic events failed)\n"));
     fclose(banner);
@@ -224,13 +256,11 @@ static void per_row_work(void)
     const ReportRow rows[] = {{"shared", r, NULL}, {"own", r, &own}};
     assert(row_work(&rows[0], &shared) == &shared);
     assert(row_work(&rows[1], &shared) == &own);
-    FILE *f = tmpfile();
-    assert(f);
-    report_table(f, "test", NULL, rows, 2, &shared);
-    rewind(f);
-    char output[2048] = {0};
-    assert(fread(output, 1, sizeof(output) - 1, f) > 0);
-    assert(fclose(f) == 0);
+    FILE *f = temporary();
+    const RowTable table = { "test", NULL, rows, 2, &shared };
+    report_table(f, &table);
+    char output[2048];
+    take_text(f, output, sizeof output);
     assert(strstr(output, " Misses/elem |\n"));
     assert(strstr(output, "| shared |") && strstr(output, " 0.500 |\n"));
     assert(strstr(output, "| own |") && strstr(output, " 5.000 |\n"));
@@ -279,33 +309,10 @@ static void bounded_list(void)
     puts("ok   bounded summary lists");
 }
 
-/* Each trial keeps its raw and scaled counts, scheduling times and the
- * counter set it was measured with; Miss % needs matching event semantics. */
-static void counter_metadata(void)
+/* Which events each architecture's counters read, and that Miss % needs
+ * both counters to count the same population. */
+static void miss_semantics(void)
 {
-    sample_count = 0;
-    sample_next = 0;
-    ioctl_failure = 0;
-    sample(0, 0, 0);
-    sample(200, 100, 50);
-    Result r = {0};
-    perf_start();
-    perf_stop(&r);
-    assert(r.perf_status == PERF_OK);
-    for (int c = 0; c < CTR_COUNT; c++) {
-        assert(r.raw_counts[c] == 50);
-        assert(r.counts[c] == 100);
-    }
-    assert(r.enabled_ns == 200 && r.running_ns == 100);
-    assert(r.open_mask == perf_open_mask && r.raw_mask == perf_raw_mask);
-
-    const int saved_leader = perf_leader;
-    perf_leader = -1;
-    r.perf_status = PERF_OK;
-    perf_stop(&r);
-    assert(r.perf_status == PERF_NONE);
-    perf_leader = saved_leader;
-
     assert(counter_semantics(CTR_BRANCHES, 0, ARCH_X86) == SEM_RETIRED);
     assert(counter_semantics(CTR_MISSES, 0, ARCH_X86) == SEM_RETIRED);
     assert(counter_semantics(CTR_BRANCHES, 0, ARCH_ARM) == SEM_RETIRED);
@@ -330,6 +337,33 @@ static void counter_metadata(void)
     }
     m.counts[CTR_BRANCHES] = 0;
     assert(!miss_rate_valid(&m));
+}
+
+/* Each trial keeps its raw and scaled counts, scheduling times and the
+ * counter set it was measured with. */
+static void counter_metadata(void)
+{
+    reset_samples();
+    sample(0, 0, 0);
+    sample(200, 100, 50);
+    Result r = {0};
+    perf_start();
+    perf_stop(&r);
+    assert(r.perf_status == PERF_OK);
+    for (int c = 0; c < CTR_COUNT; c++) {
+        assert(r.raw_counts[c] == 50);
+        assert(r.counts[c] == 100);
+    }
+    assert(r.enabled_ns == 200 && r.running_ns == 100);
+    assert(r.open_mask == perf_open_mask && r.raw_mask == perf_raw_mask);
+
+    const int saved_leader = perf_leader;
+    perf_leader = -1;
+    r.perf_status = PERF_OK;
+    perf_stop(&r);
+    assert(r.perf_status == PERF_NONE);
+    perf_leader = saved_leader;
+    miss_semantics();
     puts("ok   per-result counter metadata and semantics");
 }
 
@@ -353,13 +387,17 @@ static void pair_schedule(void)
     MEASURE_PAIR(ra, 0, stub_a(0), rb, 1, stub_b(0), p);
     assert(call_n == 8 && memcmp(call_order, "AABBBBAA", 8) == 0);
     assert(trial_log_len == 4);
-    const char order[] = "ABBA";
+    static const struct { int variant; const char *call; } want[4] = {
+        { 0, "stub_a(0)" }, { 1, "stub_b(0)" }, { 1, "stub_b(0)" }, { 0, "stub_a(0)" },
+    };
     for (int i = 0; i < 4; i++) {
         const TrialRecord *t = &trial_log[i];
-        assert(t->pair == p && t->test == 1 && t->seq == i);
-        assert(t->variant == (order[i] == 'A' ? 0 : 1));
+        assert(t->pair == p);
+        assert(t->test == 1);
+        assert(t->seq == i);
+        assert(t->variant == want[i].variant);
         assert(t->trial == i / 2);
-        assert(strcmp(t->call, order[i] == 'A' ? "stub_a(0)" : "stub_b(0)") == 0);
+        assert(strcmp(t->call, want[i].call) == 0);
     }
     assert(ra.result == 1 && rb.result == 2);
     assert(pair_info[p].a == 0 && pair_info[p].b == 1 && pair_info[p].test == 1);
@@ -390,23 +428,18 @@ static int log_cost_pair(const u64 cycles_b[3], u64 misses_b, int bad, int all_b
         Result a = counted(100, 0, 1), b = counted(cycles_b[k], misses_b, 2);
         if (k == bad || all_bad) b.perf_status = PERF_READ_FAILED;
         if (all_bad) a.perf_status = PERF_READ_FAILED;
-        log_trial(0, p, k, "x", &a);
-        log_trial(1, p, k, "x", &b);
+        log_trial(&(TrialId){ 0, p, k }, "x", &a);
+        log_trial(&(TrialId){ 1, p, k }, "x", &b);
     }
     return p;
 }
 
 static void pair_text(int pair, int ratio, char *buf, size_t bufsz)
 {
-    FILE *f = tmpfile();
-    assert(f);
-    if (ratio) emit_pair_ratio(f, "", "Slowdown", pair, "");
+    FILE *f = temporary();
+    if (ratio) emit_pair_ratio(f, "", "Slowdown", pair);
     print_pair_cost(f, pair);
-    rewind(f);
-    memset(buf, 0, bufsz);
-    size_t n = fread(buf, 1, bufsz - 1, f);
-    (void)n;
-    assert(fclose(f) == 0);
+    take_text(f, buf, bufsz);
 }
 
 /* Effective cost: summed signed differences over valid pairs, a partial
@@ -452,17 +485,12 @@ static void paired_cost(void)
  * through; -o and --json must never name one file. */
 static void json_escaping(void)
 {
-    FILE *f = tmpfile();
-    assert(f);
+    FILE *f = temporary();
     json_string(f, "a\"b\\c\n\x01é");
-    rewind(f);
-    char out[64] = {0};
-    size_t n = fread(out, 1, sizeof out - 1, f);
-    (void)n;
-    assert(fclose(f) == 0);
+    char out[64];
+    take_text(f, out, sizeof out);
     assert(strcmp(out, "\"a\\\"b\\\\c\\n\\u0001é\"") == 0);
-    FILE *a = tmpfile(), *b = tmpfile();
-    assert(a && b);
+    FILE *a = temporary(), *b = temporary();
     assert(same_open_file(a, a) == 1);
     assert(same_open_file(a, b) == 0);
     assert(fclose(a) == 0 && fclose(b) == 0);
@@ -470,6 +498,19 @@ static void json_escaping(void)
     assert(strcmp(perf_status_name(PERF_NONE), "none") == 0);
     assert(strcmp(semantics_name(SEM_SPECULATIVE), "speculative") == 0);
     puts("ok   JSON string escaping and same-file detection");
+}
+
+/* json_digest_env() writes `want` when the variable is `value` (NULL:
+ * unset). */
+static void check_digest(const char *value, const char *want)
+{
+    if (value) assert(setenv("BRANCH_BENCH_TEST_DIGEST", value, 1) == 0);
+    else assert(unsetenv("BRANCH_BENCH_TEST_DIGEST") == 0);
+    FILE *f = temporary();
+    json_digest_env(f, "BRANCH_BENCH_TEST_DIGEST");
+    char out[80];
+    take_text(f, out, sizeof out);
+    assert(strcmp(out, want) == 0);
 }
 
 /* Provenance metadata accepts only canonical SHA-256 strings, regardless
@@ -480,29 +521,20 @@ static void digest_environment(void)
                                  "0123456789abcdef0123456789abcdef";
     static const char invalid[] = "g123456789abcdef0123456789abcdef"
                                   "0123456789abcdef0123456789abcdef";
-    const char *values[] = { NULL, "abc", invalid, digest };
-    for (unsigned i = 0; i < sizeof values / sizeof values[0]; i++) {
-        if (values[i]) assert(setenv("BRANCH_BENCH_TEST_DIGEST", values[i], 1) == 0);
-        else assert(unsetenv("BRANCH_BENCH_TEST_DIGEST") == 0);
-        FILE *f = tmpfile();
-        assert(f);
-        json_digest_env(f, "BRANCH_BENCH_TEST_DIGEST");
-        rewind(f);
-        char out[80] = {0};
-        assert(fread(out, 1, sizeof out - 1, f) > 0);
-        assert(fclose(f) == 0);
-        if (i == 3) {
-            assert(out[0] == '"' && out[65] == '"' && out[66] == '\0');
-            assert(strncmp(out + 1, digest, 64) == 0);
-        } else assert(strcmp(out, "null") == 0);
-    }
+    static const char *const rejected[] = { "abc", invalid };
+    char quoted[sizeof digest + 2];
+    snprintf(quoted, sizeof quoted, "\"%s\"", digest);
+    check_digest(NULL, "null");
+    for (int i = 0; i < 2; i++) check_digest(rejected[i], "null");
+    check_digest(digest, quoted);
     assert(unsetenv("BRANCH_BENCH_TEST_DIGEST") == 0);
     puts("ok   provenance digests reject missing, short and nonhex environment values");
 }
 
-static void seeds(void)
+/* Every input seed follows from --seed, the test, configuration and index,
+ * and from nothing else. */
+static void seed_derivation(void)
 {
-    const u64 saved = base_seed;
     base_seed = 1;
     assert(test_seed(3, 0, 0) == test_seed(3, 0, 0));            /* deterministic */
     for (int a = 1; a <= NUM_TESTS; a++)
@@ -518,6 +550,10 @@ static void seeds(void)
     seed_test(4); rng64(); rng64();
     seed_test(4);
     assert(rng_state == test_seed(4, 0, 0));                     /* prior draws don't leak */
+}
+
+static void bounded_draws(void)
+{
     for (int i = 0; i < 1000; i++) assert(rng_below(3) < 3);
     assert(rng_below(1) == 0);
     u8 a[257]; unsigned before[256] = {0}, after[256] = {0};
@@ -525,16 +561,32 @@ static void seeds(void)
     shuffle_u8(a, 257);
     for (int i = 0; i < 257; i++) after[a[i]]++;
     assert(memcmp(before, after, sizeof before) == 0);           /* same multiset */
+}
+
+static void seed_parsing(void)
+{
+    static const struct { const char *text; u64 value; } valid[] = {
+        { "0", 0 }, { "0x10", 16 }, { "0X1f", 31 }, { "08", 8 },
+        { "010", 10 },                                           /* decimal, not octal */
+        { "18446744073709551615", UINT64_MAX },
+    };
+    static const char *const invalid[] = {
+        "0x", "0xg", "18446744073709551616", "-1", "", "5x",
+    };
     u64 v;
-    assert(parse_seed("0", &v) && v == 0);
-    assert(parse_seed("0x10", &v) && v == 16);
-    assert(parse_seed("0X1f", &v) && v == 31);
-    assert(parse_seed("010", &v) && v == 10);                    /* decimal, not octal */
-    assert(parse_seed("08", &v) && v == 8);
-    assert(!parse_seed("0x", &v) && !parse_seed("0xg", &v));
-    assert(parse_seed("18446744073709551615", &v) && v == UINT64_MAX);
-    assert(!parse_seed("18446744073709551616", &v));
-    assert(!parse_seed("-1", &v) && !parse_seed("", &v) && !parse_seed("5x", &v));
+    for (size_t i = 0; i < sizeof valid / sizeof valid[0]; i++) {
+        assert(parse_seed(valid[i].text, &v));
+        assert(v == valid[i].value);
+    }
+    for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) assert(!parse_seed(invalid[i], &v));
+}
+
+static void seeds(void)
+{
+    const u64 saved = base_seed;
+    seed_derivation();
+    bounded_draws();
+    seed_parsing();
     base_seed = saved;
     puts("ok   per-test seeds, unbiased draws, seed parsing");
 }
@@ -658,22 +710,27 @@ static const u8 input_b[4] = { 1, 1, 0, 1 };
 
 static void log_input_twice_same(void)
 {
-    log_input(0, input_a, 4, 1, 3);
-    log_input(0, input_a, 4, 1, 3);
+    log_cond_input(0, input_a, 4, 3);
+    log_cond_input(0, input_a, 4, 3);
 }
 static void log_input_twice_other_buffer(void)
 {
-    log_input(0, input_a, 4, 1, 3);
-    log_input(0, input_b, 4, 1, 3);
+    log_cond_input(0, input_a, 4, 3);
+    log_cond_input(0, input_b, 4, 3);
 }
 static void log_input_no_cond_twice(void)
 {
-    log_input(0, input_a, 4, 0, 0);
-    log_input(0, input_a, 4, 0, 7);   /* cond_true is ignored without has_cond */
+    log_input(0, input_a, 4);
+    log_input(0, input_a, 4);
+}
+static void log_input_cond_added(void)
+{
+    log_input(0, input_a, 4);
+    log_cond_input(0, input_a, 4, 0);
 }
 static void log_input_too_many_true(void)
 {
-    log_input(0, input_a, 4, 1, 5);
+    log_cond_input(0, input_a, 4, 5);
 }
 static void log_param_twice_same(void)
 {
@@ -701,13 +758,13 @@ static void variant_guards(void)
     assert(exit_status(log_input_twice_other_buffer) == 1);
     assert(exit_status(log_input_too_many_true) == 1);
     assert(exit_status(log_input_no_cond_twice) == 0);
+    assert(exit_status(log_input_cond_added) == 1);
     assert(exit_status(log_variant_two_labels) == 1);
     assert(exit_status(log_param_twice_same) == 0);
     assert(exit_status(log_param_conflict) == 1);
 
     char buf[256] = "";
-    FILE *f = tmpfile();
-    assert(f);
+    FILE *f = temporary();
     sanity_failed = 0;
     emit_sanity_note(f);
     assert(ftell(f) == 0);
@@ -728,331 +785,14 @@ static void trial_log_grows(void)
     reset_log(5);
     reserve_trials(40000);
     const Result r = {0};
-    for (int i = 0; i < 40000; i++) log_trial(0, -1, i, "x", &r);
+    for (int i = 0; i < 40000; i++) log_trial(&(TrialId){ 0, -1, i }, "x", &r);
     assert(trial_log_len == 40000);
     trials = saved;
     reset_log(1);
     puts("ok   trial log grows to the reserved size");
 }
 
-/* Both loop-exit kernels against their closed forms, including no loops,
- * a zero count and a single iteration. */
-static void loop_inputs(void)
-{
-    static const unsigned c[] = { 0, 5, 1, 1, 160, 512 };
-    static const u64 loops[] = { 5, 0, 1, 7, 3, 2 };
-    for (int i = 0; i < 6; i++) {
-        const u64 n = c[i];
-        assert(loop_exit(c[i], loops[i]) == loops[i] * n);
-        assert(loop_exit_body2(c[i], loops[i]) == loops[i] * (n * (n + 1) / 2 + n));
-    }
-    puts("ok   loop-exit kernels match their closed forms");
-}
-
-/* Each pattern kernel on blocks of N sites: no blocks, no passes, one
- * block and three blocks twice, against a direct count.  The byte after
- * the last block is 1 and must never be counted. */
-#define PATTERN_CHECK(N)                                                    \
-    do {                                                                    \
-        static u8 d[3 * (N) + 1];                                           \
-        u64 ones = 0;                                                       \
-        for (size_t i = 0; i < 3 * (size_t)(N); i++) {                      \
-            d[i] = (u8)((i * 7 + i / (N)) % 3 == 0);                        \
-            ones += d[i];                                                   \
-        }                                                                   \
-        d[3 * (N)] = 1;                                                     \
-        u64 first = 0;                                                      \
-        for (size_t i = 0; i < (size_t)(N); i++) first += d[i];             \
-        assert(pattern_sites_##N(d, 0, 5) == 0);                            \
-        assert(pattern_sites_##N(d, 3, 0) == 0);                            \
-        assert(pattern_sites_##N(d, 1, 1) == first);                        \
-        assert(pattern_sites_##N(d, 3, 2) == 2 * ones);                     \
-    } while (0)
-
-static void pattern_kernels(void)
-{
-    PATTERN_CHECK(1);
-#if KERNEL_ASM
-    PATTERN_CHECK(4);
-    PATTERN_CHECK(16);
-    PATTERN_CHECK(64);
-    PATTERN_CHECK(256);
-    PATTERN_CHECK(512);
-#endif
-    assert(pattern_kernel_available(1));
-    assert(pattern_kernel_available(512) == KERNEL_ASM);
-    puts("ok   pattern kernels count every site of every block, nothing past the end");
-}
-
-/* Fills a Test 5 cell into fresh buffers and validates it. */
-static int t5_check(const T5Cell *c, u8 **data, T5Stats *st)
-{
-    *data = malloc(c->blocks * c->n);
-    u8 *streams = malloc((size_t)c->n * c->l);
-    assert(*data && streams);
-    t5_fill(c, *data, streams);
-    free(streams);
-    return t5_validate(c, *data, st);
-}
-
-static void t5_bad_blocks(void)
-{
-    const T5Cell c = { 4, 8, 12, T5_RANDOM_WORDS };   /* 12 blocks: not whole periods */
-    u8 data[48], streams[32];
-    t5_fill(&c, data, streams);
-}
-
-/* Test 5's inputs: every site's stream is periodic and checked from the
- * data alone; controls have their exact counts; seeds decide the words. */
-static void t5_inputs(void)
-{
-    T5Stats st;
-    u8 *data;
-    const T5Cell known = { 4, 8, 16, T5_RANDOM_WORDS };
-    u8 known_data[64];
-    for (unsigned b = 0; b < 16; b++)
-        for (unsigned site = 0; site < 4; site++)
-            known_data[b * 4 + site] = site ? (u8)((b >> (site - 1)) & 1u) : 0;
-    assert(t5_validate(&known, known_data, &st));
-    assert(st.site_ones[0] == 0 && st.site_period[0] == 1);
-    for (unsigned site = 1; site < 4; site++) {
-        assert(st.site_ones[site] == 4);
-        assert(st.site_period[site] == 1u << site);
-    }
-    const T5Cell words = { 4, 8, 256, T5_RANDOM_WORDS };
-    assert(t5_check(&words, &data, &st) == 1);
-    assert(st.ones == count_ones(data, 256 * 4));
-    data[17] ^= 1;                                   /* breaks site 1's period */
-    assert(t5_validate(&words, data, &st) == 0);
-    const u64 h1 = fnv1a64(data, 256 * 4);
-    free(data);
-    assert(t5_check(&words, &data, &st) == 1);
-    data[17] ^= 1;
-    assert(fnv1a64(data, 256 * 4) == h1);            /* same seed, same words */
-    data[17] ^= 1;
-    const u64 h_same = fnv1a64(data, 256 * 4);
-    free(data);
-    const u64 saved_seed = base_seed;
-    base_seed ^= 0x5555;
-    assert(t5_check(&words, &data, &st) == 1);
-    assert(fnv1a64(data, 256 * 4) != h_same);        /* another base seed, other words */
-    free(data);
-    base_seed = saved_seed;
-
-    const T5Cell crowded = { 512, 8, 256, T5_RANDOM_WORDS };
-    assert(t5_check(&crowded, &data, &st) == 1);
-    assert(st.distinct <= 256);                      /* only 256 8-bit words exist */
-    free(data);
-
-    const T5Cell db = { 1, 32, 2048, T5_DEBRUIJN };
-    assert(t5_check(&db, &data, &st) == 1);
-    assert(st.ones == 2048 / 2 && st.distinct == 1 && st.short_period == 0);
-    free(data);
-
-    const T5Cell ref = { 1, 65536, 65536, T5_BALANCED_REF };
-    assert(t5_check(&ref, &data, &st) == 1);
-    assert(st.ones == 32768);
-    free(data);
-
-    const T5Cell zero = { 1, 2, 64, T5_CONSTANT0 };
-    assert(t5_check(&zero, &data, &st) == 1);
-    assert(st.ones == 0 && st.short_period == 1);    /* all zeros: period 1 < 2 */
-    free(data);
-    const T5Cell alt = { 1, 2, 64, T5_ALTERNATING };
-    assert(t5_check(&alt, &data, &st) == 1);
-    assert(st.ones == 32 && st.short_period == 0);
-    free(data);
-
-    const T5Cell empty = { 4, 8, 0, T5_RANDOM_WORDS };   /* no period to rebuild */
-    u8 none[1] = {0};
-    assert(t5_validate(&empty, none, &st) == 0);
-    assert(exit_status(t5_bad_blocks) == 1);
-    puts("ok   Test 5 inputs: periodic sites, independent validator, controls, seeds");
-}
-
-/* Training runs exactly E periods per site: whole passes plus a prefix
- * (8 × 16 = 128 executions per site over 96 blocks: one pass and 32
- * blocks).  The exposure record counts training and the timed passes. */
-static void t5_training(void)
-{
-    const unsigned n = KERNEL_ASM ? 4 : 1;   /* the C build has N = 1 only */
-    static u8 ones[96 * 4];
-    memset(ones, 1, sizeof ones);
-    assert(t5_train(n, ones, 96, 16, 8) == 128 * n);
-    assert(t5_train(n, ones, 96, 16, 6) == 96 * n);      /* exactly one pass */
-    assert(t5_train(n, ones, 96, 16, 2) == 32 * n);      /* a prefix only */
-    memset(t5_site_execs, 0, sizeof t5_site_execs);
-    const T5Row r = { { n, 16, 96, T5_RANDOM_WORDS }, 8, 0, 3, T5_MEASURED, 0 };
-    t5_prepare(&r, ones);
-    assert(next_has_exposure && next_exposure == 128);
-    assert(t5_site_execs[t5_kernel_index(n)] == 128 + 96 * 3);
-    next_has_exposure = 0;
-    memset(t5_site_execs, 0, sizeof t5_site_execs);
-    puts("ok   Test 5 training runs exact periods and records exposure");
-}
-
-/* Cells without a kernel in this build, or over the budget, are skipped
- * with their reason; every profile's rows fit and are measured as one
- * stream each. */
-static void t5_skips(void)
-{
-    const T5Profile *p = &t5_profiles[PROFILE_STANDARD];
-    T5Row r = { { 4, 16, 96, T5_RANDOM_WORDS }, 64, 0, 0, T5_MEASURED, 0 };
-    r.passes = t5_passes(&r.cell, p->min_execs);
-    assert(t5_skip_reason(&r, p) == (KERNEL_ASM ? T5_MEASURED : T5_SKIP_BACKEND));
-    r.cell.n = 1;
-    r.exposure = 1u << 30;
-    assert(t5_skip_reason(&r, p) == T5_SKIP_BUDGET);
-    for (int prof = PROFILE_QUICK; prof <= PROFILE_RESEARCH; prof++) {
-        T5Row rows[T5_MAX_ROWS];
-        const int n = t5_rows(&t5_profiles[prof], rows);
-        const int measured = t5_number(rows, n);
-        int skipped = 0;
-        for (int i = 0; i < n; i++) {
-            skipped += rows[i].skip != T5_MEASURED;
-            assert(rows[i].cell.blocks % rows[i].cell.l == 0);
-            if (!KERNEL_ASM && rows[i].cell.n > 1) assert(rows[i].skip == T5_SKIP_BACKEND);
-        }
-        assert(measured + skipped == n);
-        if (KERNEL_ASM) assert(skipped == 0);
-    }
-    puts("ok   Test 5 skips: backend and budget reasons, profile grids fit");
-}
-
-/* Test 7: every profile's grid and replica count, boundary counts, branch
- * totals, replica rows and mapping order, and a replica's pair skipped
- * whole (measured first) when one of its mappings fails. */
-static void t7_layouts(void)
-{
-    static const int want[] = { 8, 64, 320 };
-    static const int replicas[] = { 2, 4, 4 };
-    LayoutRow *t = calloc(T7_MAX_ROWS, sizeof *t);
-    assert(t);
-    for (int prof = PROFILE_QUICK; prof <= PROFILE_RESEARCH; prof++) {
-        const T7Profile *p = &t7_profiles[prof];
-        assert(p->replicas == replicas[prof] && t8_profiles[prof].replicas == replicas[prof]);
-        assert(p->replicas <= LAYOUT_MAX_REPLICAS && want[prof] <= T7_MAX_GEOMS);
-        assert(t7_count(p) == want[prof] && t7_rows(p, t) == want[prof]);
-        for (int i = 0; i < want[prof]; i++)
-            assert(t[i].traversals * t[i].spec.nodes == p->budget && t[i].spec.kind == i % T7_KINDS);
-    }
-#if T7_ARCH == LAYOUT_X86
-    LayoutRow r;
-    memset(&r, 0, sizeof r);
-    r.spec = (LayoutSpec){ LAYOUT_X86, LAYOUT_TAKEN, 64, 32, 28 };
-    assert(layout_geometry(&r.spec, &r.info) == LAYOUT_OK);
-    /* Line offsets alternate 28 and 60: every site crosses 32, half cross 64. */
-    assert(t7_cross_sites(&r, 32, 1) == 64 && t7_cross_sites(&r, 64, 0) == 32);
-    r.spec.placement = 60;
-    r.spec.spacing = 64;
-    assert(layout_geometry(&r.spec, &r.info) == LAYOUT_OK);
-    assert(t7_cross_sites(&r, 64, 0) == 64);
-    r.spec.placement = 0;
-    r.spec.spacing = 8;
-    r.spec.kind = LAYOUT_JUMP;
-    assert(layout_geometry(&r.spec, &r.info) == LAYOUT_OK);
-    assert(t7_cross_sites(&r, 32, 1) == 0 && t7_cross_other(&r) == 0);
-    r.spec.kind = LAYOUT_NOT_TAKEN;
-    r.spec.spacing = 26;   /* 6-byte sites ending at offsets 32k, from site 3 on */
-    assert(layout_geometry(&r.spec, &r.info) == LAYOUT_OK);
-    assert(t7_cross_sites(&r, 32, 1) > 0);
-#endif
-#if LAYOUT_EXEC
-    begin_test(7);
-    const T7Profile *q = &t7_profiles[PROFILE_QUICK];
-    LayoutRow geoms[8];
-    int ga[4], gb[4], pa[8], pb[8];
-    const int g = t7_rows(q, geoms);
-    const int pairs = layout_replica_pairs(ga, gb, t7_pairs(g, ga, gb), q->replicas, pa, pb);
-    const int n = layout_replicate(geoms, g, q->replicas, t);
-    assert(g == 8 && n == 16 && pairs == 8);
-    /* Rows are row-major (geometry, replica), mappings replica-major; pair
-     * k * R + r is geometry pair k (jump → taken, fill → not-taken) at r. */
-    for (int i = 0; i < n; i++)
-        assert(t[i].replica == i % 2 && t[i].mapping_order == (i % 2) * g + i / 2);
-    assert(pa[0] == 0 && pb[0] == 2 && pa[1] == 1 && pb[1] == 3);
-    assert(pa[2] == 6 && pb[2] == 4 && pa[3] == 7 && pb[3] == 5);
-    layout_fail_kind = 1;      /* mapping 2 (not-taken, replica 0) fails: that replica's pair skips */
-    layout_fail_after = 2;
-    layout_prepare_all(t, n, q->replicas, pa, pb, pairs);
-    for (int i = 0; i < 4; i++) assert(t[i].skip == LAYOUT_MEASURED);
-    assert(t[4].skip == LAYOUT_SKIP_MAP && t[6].skip == LAYOUT_SKIP_MAP && !t[6].map.base);
-    assert(t[5].skip == LAYOUT_MEASURED && t[7].skip == LAYOUT_MEASURED);
-    /* One emitted copy per geometry, mapped at a distinct address per replica. */
-    assert(t[1].code == t[0].code && t[1].map.base && t[1].map.base != t[0].map.base);
-    assert(layout_number(t, n) == n - 2 && t[4].variant == n - 2 && t[6].variant == n - 1);
-    assert(t[5].variant == 4 && t[7].variant == 5);
-    for (int i = 0; i < n; i++) if (t[i].skip == LAYOUT_MEASURED) assert(layout_chain(&t[i].map, 3) == 3);
-    layout_release(t, n);
-    t7_rows(q, geoms);
-    layout_replicate(geoms, g, q->replicas, t);
-    layout_fail_kind = 2;      /* mapping 1 (taken, replica 0) cannot become executable */
-    layout_fail_after = 1;
-    layout_prepare_all(t, n, q->replicas, pa, pb, pairs);
-    assert(t[0].skip == LAYOUT_SKIP_PROTECT && t[2].skip == LAYOUT_SKIP_PROTECT && !t[0].map.base);
-    assert(t[1].skip == LAYOUT_MEASURED && t[3].skip == LAYOUT_MEASURED && t[4].skip == LAYOUT_MEASURED);
-    layout_release(t, n);
-    layout_fail_kind = 0;
-    layout_fail_after = -1;
-    variant_count = 0;
-#endif
-    free(t);
-    puts("ok   Test 7 grids, replicas, boundary counts and per-replica pair skips");
-}
-
-/* Test 8: every profile's grid, a route that starts at site 0 and visits
- * every site once, a route that follows --seed and is the same on every
- * call, and route statistics on a hand-checked layout. */
-static void t8_layouts(void)
-{
-    static const int want[] = { 12, 54, 96 };
-    LayoutRow *t = calloc(T8_MAX_ROWS, sizeof *t);
-    assert(t);
-    for (int prof = PROFILE_QUICK; prof <= PROFILE_RESEARCH; prof++) {
-        const T7Profile *p = &t8_profiles[prof];
-        assert(t8_count(p) == want[prof] && t8_rows(p, t, 0) == want[prof]);
-        for (int i = 0; i < want[prof]; i++)
-            assert(t[i].traversals * t[i].spec.nodes == p->budget && t[i].spec.kind == LAYOUT_JUMP &&
-                   !t[i].order && t[i].spec.nodes <= LAYOUT_MAX_NODES);
-    }
-    const u64 seed = base_seed;
-    size_t *a = t8_route(4096, 64);
-    size_t *b = t8_route(4096, 64);
-    u8 *seen = calloc(4096, 1);
-    assert(seen && a[0] == 0 && !memcmp(a, b, 4096 * sizeof *a));
-    size_t moved = 0;
-    for (size_t i = 0; i < 4096; i++) {
-        assert(a[i] < 4096 && !seen[a[i]]);
-        seen[a[i]] = 1;
-        moved += a[i] != i;
-    }
-    assert(moved > 4000);
-    free(b);
-    base_seed = seed + 1;
-    b = t8_route(4096, 64);
-    assert(memcmp(a, b, 4096 * sizeof *a) != 0);
-    base_seed = seed;
-    free(a);
-    free(b);
-    free(seen);
-    /* N = 4, S = 64: sites at 64, 128, 192, 256, closure at 320, all in the
-     * first page.  Sequential: four 64-byte jumps.  Route 0, 3, 1, 2:
-     * 192 + 128 + 64 bytes between sites, then 128 to the closure. */
-    LayoutRow r;
-    memset(&r, 0, sizeof r);
-    r.spec = (LayoutSpec){ T7_ARCH ? T7_ARCH : LAYOUT_X86, LAYOUT_JUMP, 4, 64, 0 };
-    assert(layout_geometry(&r.spec, &r.info) == LAYOUT_OK);
-    u64 distance;
-    u64 pages;
-    t8_route_stats(&r, &distance, &pages);
-    assert(distance == 4 * 64 && pages == 0);
-    size_t order[] = { 0, 3, 1, 2 };
-    r.order = order;
-    t8_route_stats(&r, &distance, &pages);
-    assert(distance == 3 * 64 + 2 * 64 + 64 + 2 * 64);
-    free(t);
-    puts("ok   Test 8 grids, seeded routes and route statistics");
-}
+#include "perf_test_workloads.c"
 
 /* A wrong fastest observation must invalidate a run even when the median
  * and a second comparison's observations are correct. */
@@ -1064,10 +804,10 @@ static void every_checksum(void)
     for (int k = 0; k < 3; k++) {
         r.result = k == 0 ? 43 : 42;
         r.time_ms = k;
-        log_trial(0, 0, k, "fixture", &r);
+        log_trial(&(TrialId){ 0, 0, k }, "fixture", &r);
     }
     r.result = 42;
-    for (int k = 0; k < 3; k++) log_trial(0, 1, k, "fixture", &r);
+    for (int k = 0; k < 3; k++) log_trial(&(TrialId){ 0, 1, k }, "fixture", &r);
     assert(representative(1, 0).result == 42);
     sanity_failed = 0;
     check_results(0, "nonmedian regression", 42);

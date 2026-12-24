@@ -91,9 +91,9 @@ static int equal_target_counts(const u8 *idx, size_t n, unsigned targets)
         if (idx[i] >= targets) return 0;
         count[idx[i]]++;
     }
-    for (unsigned t = 0; t < targets; t++)
-        if (count[t] != n / targets) return 0;
-    return 1;
+    int equal = 1;
+    for (unsigned t = 0; t < targets; t++) equal &= count[t] == n / targets;
+    return equal;
 }
 
 static int test3_size_ok(size_t len)
@@ -127,12 +127,23 @@ CHECK_LEN(t3_prefix_len_check, t3_prefix, T3_COUNTS);
 /* The largest target count is NUM_FUNCS: T = 1 << (T3_COUNTS - 1). */
 typedef char t3_counts_check[(1u << (T3_COUNTS - 1)) == NUM_FUNCS ? 1 : -1];
 
-/* Builds target count i's two sequences, checks their target counts and
- * measures them as one pair. */
-static void measure_targets(int i, u8 *cyclic, u8 *shuffled, size_t len,
-                            ReportRow rows[2 * T3_COUNTS], int *pair)
+/* Test 3's two index sequences, rows, and each target count's pair. */
+typedef struct {
+    u8       *cyclic;
+    u8       *shuffled;
+    ReportRow rows[2 * T3_COUNTS];
+    int       pairs[T3_COUNTS];
+} T3Run;
+
+/* Builds target count i's two sequences of len calls, checks their target
+ * counts and measures them as one pair.  len is an argument, not a T3Run
+ * field, on purpose: GCC then knows from test3_size_ok() that it is not 0,
+ * which decides whether dispatch_indexed() starts with a check for it. */
+static void measure_targets(int i, T3Run *t, size_t len)
 {
     const unsigned targets = 1u << i;
+    u8 *cyclic = t->cyclic;
+    u8 *shuffled = t->shuffled;
     fill_cyclic(cyclic, len, targets);
     memcpy(shuffled, cyclic, len);
     rng_state = test_seed(3, targets, 0);
@@ -141,13 +152,14 @@ static void measure_targets(int i, u8 *cyclic, u8 *shuffled, size_t len,
         fprintf(stderr, "Internal error: Test 3 input check failed for %u targets\n", targets);
         exit(1);
     }
-    log_input(2 * i, cyclic, len, 0, 0);
-    log_input(2 * i + 1, shuffled, len, 0, 0);
-    MEASURE_PAIR(rows[2 * i].r, 2 * i, dispatch_indexed(cyclic, len),
-                 rows[2 * i + 1].r, 2 * i + 1, dispatch_indexed(shuffled, len), *pair);
-    check_results(2 * i, rows[2 * i].label, dispatch_reference(cyclic, len));
-    check_results(2 * i + 1, rows[2 * i + 1].label,
-                 dispatch_reference(shuffled, len));
+    const int a = 2 * i;
+    const int b = a + 1;
+    log_input(a, cyclic, len);
+    log_input(b, shuffled, len);
+    MEASURE_PAIR(t->rows[a].r, a, dispatch_indexed(cyclic, len),
+                 t->rows[b].r, b, dispatch_indexed(shuffled, len), t->pairs[i]);
+    check_results(a, t->rows[a].label, dispatch_reference(cyclic, len));
+    check_results(b, t->rows[b].label, dispatch_reference(shuffled, len));
 }
 
 static void run_test3(FILE *report)
@@ -166,23 +178,20 @@ static void run_test3(FILE *report)
                   "Test 3 needs --size to be a multiple of 64 (equal calls to every target).");
         return;
     }
-    u8 *cyclic   = malloc(len);
-    u8 *shuffled = malloc(len);
-    if (!cyclic || !shuffled) { perror("malloc"); exit(1); }
-
-    ReportRow rows[2 * T3_COUNTS];
-    init_rows(rows, t3_labels, 2 * T3_COUNTS);
-    int pairs[T3_COUNTS];
-    for (int i = 0; i < T3_COUNTS; i++)
-        measure_targets(i, cyclic, shuffled, len, rows, &pairs[i]);
-    free(cyclic);
-    free(shuffled);
+    T3Run t;
+    t.cyclic = xmalloc(len);
+    t.shuffled = xmalloc(len);
+    init_rows(t.rows, t3_labels, 2 * T3_COUNTS);
+    for (int i = 0; i < T3_COUNTS; i++) measure_targets(i, &t, len);
+    free(t.cyclic);
+    free(t.shuffled);
 
     const Work work = { len, "call" };
-    emit_rows(report, T3_TITLE, T3_DESC, rows, 2 * T3_COUNTS, &work);
+    const RowTable table = { T3_TITLE, T3_DESC, t.rows, 2 * T3_COUNTS, &work };
+    emit_rows(report, &table);
     printf("\n");
     for (int i = 0; i < T3_COUNTS; i++)
-        emit_pair_ratio(report, t3_prefix[i], t3_ratio[i], pairs[i], "");
-    print_pair_cost(report, pairs[T3_COUNTS - 1]);   /* 64 targets */
+        emit_pair_ratio(report, t3_prefix[i], t3_ratio[i], t.pairs[i]);
+    print_pair_cost(report, t.pairs[T3_COUNTS - 1]);   /* 64 targets */
     printf("\n");
 }

@@ -120,6 +120,7 @@ static int      hard_selected = 0;     /* --hard: all tests, including 5–8 */
 static u64      base_seed = DEFAULT_SEED;  /* --seed: every test's input derives from it */
 static int      seed_given = 0;        /* --seed was on the command line */
 static int      cpu_requested = -1;    /* --cpu: CPU to pin to, -1 = none */
+static const char *report_path = NULL; /* -o/--output: Markdown report file */
 static const char *json_path = NULL;   /* --json: JSON Lines export file */
 
 /* --profile: which grids Tests 5–8 measure.  Tests 1–4 ignore it. */

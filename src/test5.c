@@ -109,63 +109,69 @@ static int t5_skip_reason(const T5Row *r, const T5Profile *p)
     return (u64)c->n * per_site > p->budget ? T5_SKIP_BUDGET : T5_MEASURED;
 }
 
-static int t5_add(T5Row *rows, int k, const T5Profile *p, const T5Cell *c,
-                  unsigned exposure, int group)
+/* A profile's rows as they are added, all at `exposure` and in `group`. */
+typedef struct {
+    const T5Profile *p;
+    T5Row           *rows;
+    int              n;
+    unsigned         exposure;
+    int              group;
+} T5Grid;
+
+static void t5_add(T5Grid *grid, T5Cell c)
 {
-    if (k >= T5_MAX_ROWS) log_full("Test 5 row table");
-    T5Row *r = &rows[k];
-    r->cell = *c;
-    r->exposure = exposure;
-    r->group = group;
-    r->passes = t5_passes(c, p->min_execs);
-    r->skip = t5_skip_reason(r, p);
+    if (grid->n >= T5_MAX_ROWS) log_full("Test 5 row table");
+    T5Row *r = &grid->rows[grid->n++];
+    r->cell = c;
+    r->exposure = grid->exposure;
+    r->group = grid->group;
+    r->passes = t5_passes(&c, grid->p->min_execs);
+    r->skip = t5_skip_reason(r, grid->p);
     r->variant = -1;
-    return k + 1;
 }
 
-/* Adds group g's N × L random-word cells at one exposure. */
-static int t5_add_group(T5Row *rows, int k, const T5Profile *p, int g, unsigned exposure)
+/* Adds the N × L random-word cells of the grid's current group. */
+static void t5_add_group(T5Grid *grid)
 {
-    const T5Group *gr = &p->groups[g];
+    const T5Group *gr = &grid->p->groups[grid->group];
     for (int i = 0; i < gr->nn; i++)
-        for (int j = 0; j < gr->nl; j++) {
-            const T5Cell c = { gr->n[i], gr->l[j], gr->blocks, T5_RANDOM_WORDS };
-            k = t5_add(rows, k, p, &c, exposure, g);
-        }
-    return k;
+        for (int j = 0; j < gr->nl; j++)
+            t5_add(grid, (T5Cell){ gr->n[i], gr->l[j], gr->blocks, T5_RANDOM_WORDS });
+}
+
+/* Adds the controls: constant-0, alternating, de Bruijn, and the balanced
+ * reference last.  All get one pass count (the longest's), so the de
+ * Bruijn 32 and reference pair, and any two controls, do equal work. */
+static void t5_add_controls(T5Grid *grid)
+{
+    const T5Profile *p = grid->p;
+    const int first = grid->n;
+    t5_add(grid, (T5Cell){ 1, 2, T5_CONTROL_BLOCKS, T5_CONSTANT0 });
+    t5_add(grid, (T5Cell){ 1, 2, T5_CONTROL_BLOCKS, T5_ALTERNATING });
+    for (int i = 0; i < p->ndb; i++)
+        t5_add(grid, (T5Cell){ 1, p->db[i], T5_CONTROL_BLOCKS, T5_DEBRUIJN });
+    t5_add(grid, (T5Cell){ 1, T5_REF_LEN, T5_CONTROL_BLOCKS, T5_BALANCED_REF });
+    unsigned passes = 0;
+    for (int i = first; i < grid->n; i++)
+        if (grid->rows[i].passes > passes) passes = grid->rows[i].passes;
+    for (int i = first; i < grid->n; i++) {
+        grid->rows[i].passes = passes;
+        grid->rows[i].skip = t5_skip_reason(&grid->rows[i], p);
+    }
 }
 
 /* The profile's rows: every group's N × L cells per exposure, then the
- * controls at the last exposure (constant-0, alternating, de Bruijn, the
- * balanced reference last).  Returns how many. */
+ * controls at the last exposure.  Returns how many. */
 static int t5_rows(const T5Profile *p, T5Row rows[T5_MAX_ROWS])
 {
-    int k = 0;
-    for (int e = 0; e < p->nexp; e++)
-        for (int g = 0; g < p->ngroups; g++)
-            k = t5_add_group(rows, k, p, g, p->exposures[e]);
-    const unsigned last = p->exposures[p->nexp - 1];
-    const T5Cell zero = { 1, 2, T5_CONTROL_BLOCKS, T5_CONSTANT0 };
-    const T5Cell alt = { 1, 2, T5_CONTROL_BLOCKS, T5_ALTERNATING };
-    k = t5_add(rows, k, p, &zero, last, p->ngroups);
-    k = t5_add(rows, k, p, &alt, last, p->ngroups);
-    for (int i = 0; i < p->ndb; i++) {
-        const T5Cell db = { 1, p->db[i], T5_CONTROL_BLOCKS, T5_DEBRUIJN };
-        k = t5_add(rows, k, p, &db, last, p->ngroups);
+    T5Grid grid = { p, rows, 0, 0, 0 };
+    for (int e = 0; e < p->nexp; e++) {
+        grid.exposure = p->exposures[e];
+        for (grid.group = 0; grid.group < p->ngroups; grid.group++) t5_add_group(&grid);
     }
-    const T5Cell ref = { 1, T5_REF_LEN, T5_CONTROL_BLOCKS, T5_BALANCED_REF };
-    const int first = k - 2 - p->ndb;
-    k = t5_add(rows, k, p, &ref, last, p->ngroups);
-    /* One pass count for all controls (the longest's), so the de Bruijn
-     * 32 and reference pair, and any two controls, do equal work. */
-    unsigned passes = 0;
-    for (int i = first; i < k; i++)
-        if (rows[i].passes > passes) passes = rows[i].passes;
-    for (int i = first; i < k; i++) {
-        rows[i].passes = passes;
-        rows[i].skip = t5_skip_reason(&rows[i], p);
-    }
-    return k;
+    grid.group = p->ngroups;
+    t5_add_controls(&grid);
+    return grid.n;
 }
 
 /* Per-site executions of each pattern kernel so far (training and timed),
@@ -200,17 +206,16 @@ static u64 t5_run(unsigned n, const u8 *data, size_t blocks, unsigned passes)
 }
 #undef T5_CALL
 
-/* Runs exactly `periods` periods of every site, untimed: whole passes
- * over the cell, then a prefix of whole periods.  Returns the kernels'
- * results. */
-static u64 t5_train(unsigned n, const u8 *data, size_t blocks, unsigned l, unsigned periods)
+/* Runs exactly `periods` periods of every site of a cell, untimed: whole
+ * passes, then a prefix of whole periods.  Returns the kernels' results. */
+static u64 t5_train(const T5Cell *c, const u8 *data, unsigned periods)
 {
-    const u64 total = (u64)periods * l;   /* executions per site */
-    const u64 q = total / blocks;
-    const size_t rest = (size_t)(total % blocks);   /* a multiple of l */
+    const u64 total = (u64)periods * c->l;   /* executions per site */
+    const u64 q = total / c->blocks;
+    const size_t rest = (size_t)(total % c->blocks);   /* a multiple of l */
     u64 acc = 0;
-    if (q) acc += t5_run(n, data, blocks, (unsigned)q);
-    if (rest) acc += t5_run(n, data, rest, 1);
+    if (q) acc += t5_run(c->n, data, c->blocks, (unsigned)q);
+    if (rest) acc += t5_run(c->n, data, rest, 1);
     return acc;
 }
 
@@ -220,7 +225,7 @@ static void t5_prepare(const T5Row *r, const u8 *data)
 {
     const T5Cell *c = &r->cell;
     u64 *execs = &t5_site_execs[t5_kernel_index(c->n)];
-    anti_dce_sink(t5_train(c->n, data, c->blocks, c->l, r->exposure));
+    anti_dce_sink(t5_train(c, data, r->exposure));
     *execs += (u64)r->exposure * c->l;
     next_exposure = *execs;
     next_has_exposure = 1;
@@ -232,9 +237,8 @@ static void t5_prepare(const T5Row *r, const u8 *data)
 static u8 *t5_input(const T5Row *r, T5Stats *st)
 {
     const T5Cell *c = &r->cell;
-    u8 *data = malloc(c->blocks * c->n);
-    u8 *streams = malloc((size_t)c->n * c->l);
-    if (!data || !streams) { perror("malloc"); exit(1); }
+    u8 *data = xmalloc(c->blocks * c->n);
+    u8 *streams = xmalloc((size_t)c->n * c->l);
     t5_fill(c, data, streams);
     free(streams);
     if (!t5_validate(c, data, st)) {
@@ -243,7 +247,7 @@ static u8 *t5_input(const T5Row *r, T5Stats *st)
         free(data);
         return NULL;
     }
-    log_input(r->variant, data, c->blocks * c->n, 1, st->ones);
+    log_cond_input(r->variant, data, c->blocks * c->n, st->ones);
     VariantInfo *v = variant_entry(r->variant);
     v->n_sites = c->n;
     memcpy(v->site_ones, st->site_ones, c->n * sizeof v->site_ones[0]);
@@ -273,7 +277,23 @@ static void t5_params(const T5Row *r, const T5Stats *st)
     log_param(v, "short_period", st->short_period);
 }
 
-/* Measures one row on its own. */
+/* The profile's rows with their report rows and Works, which are indexed
+ * by variant id and exist for measured rows only. */
+typedef struct {
+    const T5Row *t;
+    int          n;
+    ReportRow   *rows;
+    Work        *works;
+} T5Table;
+
+/* Sets a measured row's result, once every trial's result is checked. */
+static void t5_finish_row(const T5Table *tb, const T5Row *r, const T5Stats *st)
+{
+    tb->rows[r->variant].r = representative(current_test, r->variant);
+    check_results(r->variant, "Test 5 pattern", st->ones * r->passes);
+}
+
+/* Measures one row on its own; 0 if its input failed validation. */
 #define T5_LONE(N)                                                          \
     case N:                                                                 \
         for (int k_ = 0; k_ < n_trials; k_++)                               \
@@ -281,7 +301,7 @@ static void t5_params(const T5Row *r, const T5Stats *st)
                              pattern_sites_##N(data, blocks, passes));      \
         break;
 
-static int measure_t5_row(const T5Row *r, ReportRow *row)
+static int measure_t5_row(const T5Table *tb, const T5Row *r)
 {
     T5Stats st;
     u8 *data = t5_input(r, &st);
@@ -299,16 +319,15 @@ static int measure_t5_row(const T5Row *r, ReportRow *row)
     default:
         break;
     }
-    row->r = representative(current_test, v);
-    check_results(v, "Test 5 pattern", st.ones * passes);
+    t5_finish_row(tb, r, &st);
     free(data);
     return 1;
 }
 #undef T5_LONE
 
-/* Measures two N = 1 rows of equal work as one pair, AB/BA. */
-static int measure_t5_pair(const T5Row *ra, const T5Row *rb, ReportRow *a, ReportRow *b,
-                           int *pair)
+/* Measures two N = 1 rows of equal work as one pair, AB/BA; 0 if an input
+ * failed validation. */
+static int measure_t5_pair(const T5Table *tb, const T5Row *ra, const T5Row *rb, int *pair)
 {
     T5Stats sa;
     T5Stats sb;
@@ -329,10 +348,8 @@ static int measure_t5_pair(const T5Row *ra, const T5Row *rb, ReportRow *a, Repor
             MEASURE_PREPARED(ra->variant, p, k, t5_prepare(ra, da), pattern_sites_1(da, blocks, passes));
         }
     }
-    a->r = representative(current_test, ra->variant);
-    b->r = representative(current_test, rb->variant);
-    check_results(ra->variant, "Test 5 pattern", sa.ones * passes);
-    check_results(rb->variant, "Test 5 pattern", sb.ones * passes);
+    t5_finish_row(tb, ra, &sa);
+    t5_finish_row(tb, rb, &sb);
     *pair = p;
     free(da);
     free(db);
@@ -365,12 +382,12 @@ static void t5_label(const T5Row *r, char *buf, size_t n)
  * the ids after them; returns how many rows are measured. */
 static int t5_number(T5Row *t, int n)
 {
-    int next = 0;
+    int measured = 0;
+    for (int i = 0; i < n; i++) measured += t[i].skip == T5_MEASURED;
+    int next_measured = 0;
+    int next_skipped = measured;
     for (int i = 0; i < n; i++)
-        if (t[i].skip == T5_MEASURED) t[i].variant = next++;
-    const int measured = next;
-    for (int i = 0; i < n; i++)
-        if (t[i].skip != T5_MEASURED) t[i].variant = next++;
+        t[i].variant = t[i].skip == T5_MEASURED ? next_measured++ : next_skipped++;
     return measured;
 }
 
@@ -384,141 +401,184 @@ static int t5_by_variant(const T5Row *t, int n, int v)
     exit(1);
 }
 
-/* Measures every unskipped row, the de Bruijn 32 and reference controls
- * as the pair.  rows[] is indexed by variant id.  Returns 0 if an input
- * failed validation (nothing more is measured). */
-static int t5_measure_all(const T5Row *t, int n, ReportRow *rows, Work *works, int *pair)
+/* Labels every row and gives each measured one its report row and Work. */
+static void t5_assign(const T5Table *tb)
 {
-    int db32 = -1;
-    int ref = -1;
-    for (int i = 0; i < n; i++) {
-        if (t[i].skip != T5_MEASURED) continue;
-        if (t[i].cell.family == T5_DEBRUIJN && t[i].cell.l == 32) db32 = i;
-        if (t[i].cell.family == T5_BALANCED_REF) ref = i;
-    }
-    for (int i = 0; i < n; i++) {
-        const T5Row *r = &t[i];
-        if (r->skip != T5_MEASURED || i == ref) continue;
-        ReportRow *row = &rows[r->variant];
-        Work *w = &works[r->variant];
+    for (int i = 0; i < tb->n; i++) {
+        const T5Row *r = &tb->t[i];
+        t5_label(r, t5_labels[i], sizeof t5_labels[i]);
+        if (r->skip != T5_MEASURED) continue;
+        Work *w = &tb->works[r->variant];
         w->count = (u64)r->cell.n * r->cell.blocks * r->passes;
         w->unit = "branch";
-        row->work = w;
-        if (i != db32 || ref < 0) {
-            if (!measure_t5_row(r, row)) return 0;
-            continue;
-        }
-        ReportRow *rr = &rows[t[ref].variant];
-        Work *rw = &works[t[ref].variant];
-        *rw = *w;
-        rr->work = rw;
-        if (!measure_t5_pair(r, &t[ref], row, rr, pair)) return 0;
+        tb->rows[r->variant].label = t5_labels[i];
+        tb->rows[r->variant].work = w;
     }
-    return 1;
+}
+
+/* The measured row of a control family with period l, or NULL. */
+static const T5Row *t5_control(const T5Table *tb, int family, unsigned l)
+{
+    for (int i = 0; i < tb->n; i++) {
+        const T5Row *r = &tb->t[i];
+        if (r->cell.family != family || r->cell.l != l) continue;
+        if (r->skip == T5_MEASURED) return r;
+    }
+    return NULL;
+}
+
+/* Measures every unskipped row in order, the reference control as the pair
+ * of de Bruijn 32.  Returns 0 if an input failed validation (nothing more
+ * is measured). */
+static int t5_measure_all(const T5Table *tb, int *pair)
+{
+    const T5Row *db32 = t5_control(tb, T5_DEBRUIJN, 32);
+    const T5Row *ref = t5_control(tb, T5_BALANCED_REF, T5_REF_LEN);
+    int ok = 1;
+    for (int i = 0; i < tb->n && ok; i++) {
+        const T5Row *r = &tb->t[i];
+        if (r->skip != T5_MEASURED || r == ref) continue;
+        ok = r == db32 && ref ? measure_t5_pair(tb, r, ref, pair) : measure_t5_row(tb, r);
+    }
+    return ok;
+}
+
+static void t5_skip_note(FILE *report, const char *note)
+{
+    printf("  → %s\n", note);
+    if (report) fprintf(report, "_%s._\n\n", note);
 }
 
 /* Registers the skipped rows (after the measured ones) and says which:
  * a count of cells without their kernel in this build, and each cell over
  * the point budget. */
-static void t5_emit_skipped(FILE *report, const T5Row *t, int n, int measured)
+static void t5_emit_skipped(FILE *report, const T5Table *tb, int measured)
 {
     static const Work none = { 0, "branch" };
     char list[512] = "";
     size_t used = 0;
     int backend = 0;
-    for (int v = measured; v < n; v++) {
-        const int i = t5_by_variant(t, n, v);
+    for (int v = measured; v < tb->n; v++) {
+        const int i = t5_by_variant(tb->t, tb->n, v);
+        const T5Row *r = &tb->t[i];
         log_variant(v, t5_labels[i], &none);
-        t5_params(&t[i], NULL);
-        if (t[i].skip == T5_SKIP_BACKEND) {
+        t5_params(r, NULL);
+        if (r->skip == T5_SKIP_BACKEND) {
             backend++;
             continue;
         }
         char entry[64];
-        snprintf(entry, sizeof entry, "N=%u L=%u E=%u", t[i].cell.n, t[i].cell.l, t[i].exposure);
+        snprintf(entry, sizeof entry, "N=%u L=%u E=%u", r->cell.n, r->cell.l, r->exposure);
         list_append(list, sizeof list, &used, entry);
     }
+    char note[640];
     if (backend) {
-        printf("  → Skipped: %d cells with N > 1 (they need the assembly kernels)\n", backend);
-        if (report)
-            fprintf(report, "_Skipped: %d cells with N > 1 (they need the assembly kernels)._\n\n",
-                    backend);
+        snprintf(note, sizeof note,
+                 "Skipped: %d cells with N > 1 (they need the assembly kernels)", backend);
+        t5_skip_note(report, note);
     }
     if (used) {
-        printf("  → Skipped (over the point budget): %s\n", list);
-        if (report) fprintf(report, "_Skipped (over the point budget): %s._\n\n", list);
+        snprintf(note, sizeof note, "Skipped (over the point budget): %s", list);
+        t5_skip_note(report, note);
     }
 }
 
 /* One matrix: the measured rows, a group at one exposure and a counter. */
 typedef struct {
-    const T5Row     *t;
-    int              n;
-    const ReportRow *rows;   /* indexed by variant id */
-    const T5Group   *gr;
-    int              g;
-    unsigned         e;
-    int              ctr;
+    const T5Table *tb;
+    const T5Group *gr;
+    int            g;
+    unsigned       e;
+    int            ctr;
 } T5Matrix;
 
-/* One matrix cell: misses (or cycles) per data-branch execution of the row
- * with the matrix's group and exposure, N = nn and L = l, "skip" or "–";
- * returns 1 if it holds a number. */
-static int t5_cell(char *buf, size_t bn, const T5Matrix *m, unsigned nn, unsigned l)
+/* The row of the matrix's group and exposure with N = nn and L = l, or
+ * NULL. */
+static const T5Row *t5_matrix_find(const T5Matrix *m, unsigned nn, unsigned l)
 {
-    for (int i = 0; i < m->n; i++) {
-        const T5Row *r = &m->t[i];
-        if (r->group != m->g || r->exposure != m->e || r->cell.n != nn || r->cell.l != l) continue;
-        if (r->skip != T5_MEASURED) { snprintf(buf, bn, "skip"); return 0; }
-        const Result *res = &m->rows[r->variant].r;
-        const u64 work = m->rows[r->variant].work->count;
-        if (!result_has(res, m->ctr) || !work) break;
-        snprintf(buf, bn, m->ctr == CTR_MISSES ? "%.3f" : "%.2f",
-                 (double)res->counts[m->ctr] / (double)work);
-        return 1;
+    for (int i = 0; i < m->tb->n; i++) {
+        const T5Row *r = &m->tb->t[i];
+        if (r->group != m->g || r->exposure != m->e) continue;
+        if (r->cell.n == nn && r->cell.l == l) return r;
     }
-    snprintf(buf, bn, "–");
-    return 0;
+    return NULL;
+}
+
+/* A matrix cell's text, and whether it holds a number. */
+typedef struct {
+    char text[32];
+    int  number;
+} T5CellText;
+
+/* One matrix cell: misses (or cycles) per data-branch execution of the row
+ * with N = nn and L = l, "skip" or "–". */
+static T5CellText t5_cell(const T5Matrix *m, unsigned nn, unsigned l)
+{
+    T5CellText c = { "–", 0 };
+    const T5Row *r = t5_matrix_find(m, nn, l);
+    if (!r) return c;
+    if (r->skip != T5_MEASURED) {
+        snprintf(c.text, sizeof c.text, "skip");
+        return c;
+    }
+    const ReportRow *row = &m->tb->rows[r->variant];
+    if (!result_has(&row->r, m->ctr) || !row->work->count) return c;
+    snprintf(c.text, sizeof c.text, m->ctr == CTR_MISSES ? "%.3f" : "%.2f",
+             (double)row->r.counts[m->ctr] / (double)row->work->count);
+    c.number = 1;
+    return c;
+}
+
+/* 1 if any cell of the matrix has its counter. */
+static int t5_matrix_any(const T5Matrix *m)
+{
+    int any = 0;
+    for (int i = 0; i < m->gr->nn; i++)
+        for (int j = 0; j < m->gr->nl; j++) any |= t5_cell(m, m->gr->n[i], m->gr->l[j]).number;
+    return any;
+}
+
+static void t5_matrix_print(const T5Matrix *m, const char *what)
+{
+    const T5Group *gr = m->gr;
+    printf("\n  %s per data branch (blocks %zu, E=%u):\n  %5s", what, gr->blocks, m->e, "N");
+    for (int j = 0; j < gr->nl; j++) {
+        char head[32];
+        snprintf(head, sizeof head, "L=%u", gr->l[j]);
+        printf(" %13s", head);
+    }
+    printf("\n");
+    for (int i = 0; i < gr->nn; i++) {
+        printf("  %5u", gr->n[i]);
+        for (int j = 0; j < gr->nl; j++) printf(" %13s", t5_cell(m, gr->n[i], gr->l[j]).text);
+        printf("\n");
+    }
+}
+
+static void t5_matrix_write(FILE *report, const T5Matrix *m, const char *what)
+{
+    const T5Group *gr = m->gr;
+    fprintf(report, "**%s per data branch (blocks %zu, E=%u):**\n\n| N |", what, gr->blocks, m->e);
+    for (int j = 0; j < gr->nl; j++) fprintf(report, " L=%u |", gr->l[j]);
+    fputs("\n|---:|", report);
+    for (int j = 0; j < gr->nl; j++) fputs("---:|", report);
+    fputc('\n', report);
+    for (int i = 0; i < gr->nn; i++) {
+        fprintf(report, "| %u |", gr->n[i]);
+        for (int j = 0; j < gr->nl; j++)
+            fprintf(report, " %s |", t5_cell(m, gr->n[i], gr->l[j]).text);
+        fputc('\n', report);
+    }
+    fputc('\n', report);
 }
 
 /* One N × L table of a group at one exposure, if any cell has the counter. */
 static void t5_matrix(FILE *report, const T5Matrix *m)
 {
-    const T5Group *gr = m->gr;
-    const unsigned e = m->e;
-    char cell[32];
-    int any = 0;
-    for (int i = 0; i < gr->nn; i++)
-        for (int j = 0; j < gr->nl; j++)
-            any += t5_cell(cell, sizeof cell, m, gr->n[i], gr->l[j]);
-    if (!any) return;
     const char *what = m->ctr == CTR_MISSES ? "Misses" : "Cycles";
-    printf("\n  %s per data branch (blocks %zu, E=%u):\n  %5s", what, gr->blocks, e, "N");
-    if (report) fprintf(report, "**%s per data branch (blocks %zu, E=%u):**\n\n| N |",
-                        what, gr->blocks, e);
-    for (int j = 0; j < gr->nl; j++) {
-        snprintf(cell, sizeof cell, "L=%u", gr->l[j]);
-        printf(" %13s", cell);
-        if (report) fprintf(report, " L=%u |", gr->l[j]);
-    }
-    printf("\n");
-    if (report) {
-        fputs("\n|---:|", report);
-        for (int j = 0; j < gr->nl; j++) fputs("---:|", report);
-        fputc('\n', report);
-    }
-    for (int i = 0; i < gr->nn; i++) {
-        printf("  %5u", gr->n[i]);
-        if (report) fprintf(report, "| %u |", gr->n[i]);
-        for (int j = 0; j < gr->nl; j++) {
-            t5_cell(cell, sizeof cell, m, gr->n[i], gr->l[j]);
-            printf(" %13s", cell);
-            if (report) fprintf(report, " %s |", cell);
-        }
-        printf("\n");
-        if (report) fputc('\n', report);
-    }
-    if (report) fputc('\n', report);
+    if (!t5_matrix_any(m)) return;
+    t5_matrix_print(m, what);
+    if (report) t5_matrix_write(report, m, what);
 }
 
 /* The training, footprint, contamination and interpretation notes. */
@@ -547,29 +607,34 @@ static void t5_notes(FILE *report, const T5Profile *p)
              "(1 per N data branches, plus pass exits).");
     snprintf(line[3], sizeof line[3], "These rates describe this kernel's learnability on "
              "this machine; no knee here is a table capacity or history length.");
-    for (int i = 0; i < 4; i++) {
-        printf("  → %s\n", line[i]);
-        if (report) fprintf(report, "_%s_\n\n", line[i]);
-    }
+    for (int i = 0; i < 4; i++) emit_note(report, line[i]);
 }
 
-static void t5_summary(FILE *report, const T5Row *t, int n, const ReportRow *rows,
-                       const T5Profile *p, int pair)
+static void t5_summary(FILE *report, const T5Table *tb, const T5Profile *p, int pair)
 {
     for (int e = 0; e < p->nexp; e++)
         for (int g = 0; g < p->ngroups; g++) {
-            T5Matrix m = { t, n, rows, &p->groups[g], g, p->exposures[e], CTR_MISSES };
+            T5Matrix m = { tb, &p->groups[g], g, p->exposures[e], CTR_MISSES };
             t5_matrix(report, &m);
             m.ctr = CTR_CYCLES;
             t5_matrix(report, &m);
         }
     printf("\n");
     if (pair >= 0) {
-        emit_pair_ratio(report, "  Reference vs de Bruijn 32: ", "Reference vs de Bruijn 32",
-                        pair, "");
+        emit_pair_ratio(report, "  Reference vs de Bruijn 32: ", "Reference vs de Bruijn 32", pair);
         print_pair_cost(report, pair);
     }
     t5_notes(report, p);
+}
+
+/* Emits the measured rows, the skipped ones and the summaries. */
+static void t5_emit(FILE *report, const T5Table *tb, int measured, int pair)
+{
+    const RowTable table = { T5_TITLE, T5_DESC, tb->rows, measured, tb->works };
+    if (measured) emit_rows(report, &table);
+    t5_emit_skipped(report, tb, measured);
+    t5_summary(report, tb, &t5_profiles[profile], pair);
+    printf("\n");
 }
 
 static void run_test5(FILE *report)
@@ -582,24 +647,12 @@ static void run_test5(FILE *report)
     printf("TEST 5 — Pattern Learnability Matrix  (%s profile: %d rows, %d measured)\n",
            profile_names[profile], n, measured);
     printf("  %s\n\n", T5_DESC);
-    for (int i = 0; i < n; i++) t5_label(&t[i], t5_labels[i], sizeof t5_labels[i]);
-
-    ReportRow *rows = calloc((size_t)(measured ? measured : 1), sizeof *rows);
-    Work *works = calloc((size_t)(measured ? measured : 1), sizeof *works);
-    if (!rows || !works) { perror("calloc"); exit(1); }
-    for (int i = 0; i < n; i++)
-        if (t[i].skip == T5_MEASURED) rows[t[i].variant].label = t5_labels[i];
+    const T5Table tb = { t, n, xcalloc((size_t)measured, sizeof *tb.rows),
+                         xcalloc((size_t)measured, sizeof *tb.works) };
     int pair = -1;
-    if (!t5_measure_all(t, n, rows, works, &pair)) {
-        sanity_failed = 1;
-        free(rows);
-        free(works);
-        return;
-    }
-    if (measured) emit_rows(report, T5_TITLE, T5_DESC, rows, measured, &works[0]);
-    t5_emit_skipped(report, t, n, measured);
-    t5_summary(report, t, n, rows, p, pair);
-    free(rows);
-    free(works);
-    printf("\n");
+    t5_assign(&tb);
+    if (t5_measure_all(&tb, &pair)) t5_emit(report, &tb, measured, pair);
+    else                            sanity_failed = 1;
+    free(tb.rows);
+    free(tb.works);
 }

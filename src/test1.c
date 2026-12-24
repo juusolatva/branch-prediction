@@ -95,9 +95,8 @@ static void run_test1(FILE *report)
     seed_test(1);
     /* Read once, so the allocation and every loop provably use the same length. */
     const size_t len = size;
-    u8 *sorted   = malloc(len);
-    u8 *shuffled = malloc(len);
-    if (!sorted || !shuffled) { perror("malloc"); exit(1); }
+    u8 *sorted   = xmalloc(len);
+    u8 *shuffled = xmalloc(len);
     prepare_threshold(sorted, shuffled, len);
     u64 above = 0;
     const u64 want = threshold_reference(sorted, len, reps, &above);
@@ -109,8 +108,8 @@ static void run_test1(FILE *report)
     printf("  Counts/sums elements > %d.  Identical data, different order.\n", THRESHOLD);
     printf("  %s\n\n", note);
 
-    log_input(0, sorted, len, 1, above);
-    log_input(1, shuffled, len, 1, above);
+    log_cond_input(0, sorted, len, above);
+    log_cond_input(1, shuffled, len, above);
     Result rs = {0};
     Result rr = {0};
     int pair;
@@ -126,8 +125,11 @@ static void run_test1(FILE *report)
         { "Sorted",   rs, NULL },
         { "Shuffled", rr, NULL },
     };
-    emit_pair_summary(report, "Test 1 — Threshold Sum",
-                      "Sorted vs shuffled copies of one random byte array, same branch kernel.",
-                      rows, &work, pair);
+    const RowTable table = {
+        "Test 1 — Threshold Sum",
+        "Sorted vs shuffled copies of one random byte array, same branch kernel.",
+        rows, 2, &work
+    };
+    emit_pair_summary(report, &table, pair);
     emit_threshold_note(report, note);
 }
