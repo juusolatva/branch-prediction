@@ -83,7 +83,7 @@ static void log_full(const char *what)
 }
 
 /* The capacity that a full table of `cap` entries grows to. */
-static int grown_cap(int cap, int first, const char *what)
+static size_t grown_cap(size_t cap, size_t first, const char *what)
 {
     if (cap > INT_MAX / 4) log_full(what);
     return cap ? 2 * cap : first;
@@ -124,7 +124,7 @@ static void log_trial(const TrialId *id, const char *call, const Result *r)
 static int new_pair(int a, int b)
 {
     if (pair_count == pair_cap) {
-        pair_cap = grown_cap(pair_cap, 256, "pair table");
+        pair_cap = (int)grown_cap((size_t)pair_cap, 256, "pair table");
         pair_info = xrealloc(pair_info, (size_t)pair_cap * sizeof *pair_info);
     }
     PairInfo *p = &pair_info[pair_count];
@@ -146,8 +146,9 @@ typedef struct {
 
 /* What each variant's rows describe, for the export: its label and work,
  * registered by emit_rows(), its input, registered by log_input() or
- * log_cond_input() at setup, and its test-specific parameters (log_param()).  One entry per (test,
- * variant); the table grows outside measurements. */
+ * log_cond_input() at setup, and its test-specific parameters
+ * (log_param()).  One entry per (test, variant); the table grows outside
+ * measurements. */
 #define MAX_PARAMS 20
 
 typedef struct {
@@ -166,8 +167,8 @@ typedef struct {
 } VariantInfo;
 
 static VariantInfo *variant_info = NULL;
-static int         variant_count = 0;
-static int         variant_cap = 0;
+static size_t      variant_count = 0;
+static size_t      variant_cap = 0;
 
 /* FNV-1a, 64-bit: identifies an input buffer in the export. */
 static u64 fnv1a64(const u8 *p, size_t n)
@@ -183,7 +184,7 @@ static u64 fnv1a64(const u8 *p, size_t n)
 /* The entry for (current_test, variant), or NULL before its first use. */
 static VariantInfo *find_variant(int variant)
 {
-    for (int i = 0; i < variant_count; i++)
+    for (size_t i = 0; i < variant_count; i++)
         if (variant_info[i].test == current_test && variant_info[i].variant == variant)
             return &variant_info[i];
     return NULL;
@@ -196,7 +197,7 @@ static VariantInfo *variant_entry(int variant)
     if (v) return v;
     if (variant_count == variant_cap) {
         variant_cap = grown_cap(variant_cap, 64, "variant table");
-        variant_info = xrealloc(variant_info, (size_t)variant_cap * sizeof *variant_info);
+        variant_info = xrealloc(variant_info, variant_cap * sizeof *variant_info);
     }
     v = &variant_info[variant_count++];
     memset(v, 0, sizeof *v);

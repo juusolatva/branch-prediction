@@ -436,7 +436,7 @@ static void write_variant(FILE *f, const VariantInfo *v)
 
 static void write_variants(FILE *f)
 {
-    for (int i = 0; i < variant_count; i++) write_variant(f, &variant_info[i]);
+    for (size_t i = 0; i < variant_count; i++) write_variant(f, &variant_info[i]);
 }
 
 /* {"branches":…,"misses":…,"cycles":…} from a trial's counts or raw counts. */

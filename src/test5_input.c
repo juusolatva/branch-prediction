@@ -254,7 +254,8 @@ static int t5_validate(const T5Cell *c, const u8 *data, T5Stats *st)
     memset(st, 0, sizeof *st);
     if (!t5_shape_ok(c)) return 0;
     u8 *streams = xcalloc((size_t)c->n * c->l, 1);
-    while (st->checked < c->n && t5_check_site(c, data, streams, st)) { }
+    int ok = 1;
+    while (ok && st->checked < c->n) ok = t5_check_site(c, data, streams, st);
     free(streams);
-    return st->checked == c->n;
+    return ok;
 }

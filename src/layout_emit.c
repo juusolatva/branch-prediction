@@ -243,9 +243,11 @@ static void layout_arm_ends(const LayoutInfo *g, u8 *data)
 /* Emits n branches; the first failure's status. */
 static LayoutStatus layout_put_branches(u8 *data, int arch, const LayoutBranch *b, size_t n)
 {
-    LayoutStatus status = LAYOUT_OK;
-    for (size_t i = 0; i < n && status == LAYOUT_OK; i++) status = layout_branch(data, arch, b[i]);
-    return status;
+    for (size_t i = 0; i < n; i++) {
+        const LayoutStatus status = layout_branch(data, arch, b[i]);
+        if (status != LAYOUT_OK) return status;
+    }
+    return LAYOUT_OK;
 }
 
 static LayoutStatus layout_emit_ends(const LayoutSpec *s, const LayoutInfo *g, u8 *data)
