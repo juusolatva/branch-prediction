@@ -30,6 +30,13 @@ typedef struct {
 #define TRAIN_RUNS        1         /* untimed runs before every measured trial */
 #define COST_MIN_MISSES_PER_PAIR 1000.0
 
+/* Which trial of which variant a measurement is. */
+typedef struct {
+    int variant;
+    int pair;      /* -1 when unpaired */
+    int trial;
+} TrialId;
+
 typedef struct {
     int         test;
     int         variant;   /* row index in the test's rows[] */
@@ -75,6 +82,13 @@ static void log_full(const char *what)
     exit(1);
 }
 
+/* The capacity that a full table of `cap` entries grows to. */
+static int grown_cap(int cap, int first, const char *what)
+{
+    if (cap > INT_MAX / 4) log_full(what);
+    return cap ? 2 * cap : first;
+}
+
 /* Makes room for `streams` more variant streams of trial_count() trials
  * each (a variant in two pairs is two streams).  Called between tests,
  * never while measuring. */
@@ -83,22 +97,20 @@ static void reserve_trials(int streams)
     const long long need = (long long)trial_log_len + (long long)streams * trial_count();
     if (need <= trial_log_cap) return;
     if (need > INT_MAX / 2) log_full("trial log");
-    TrialRecord *grown = realloc(trial_log, (size_t)need * sizeof *grown);
-    if (!grown) { perror("realloc"); exit(1); }
-    trial_log = grown;
+    trial_log = xrealloc(trial_log, (size_t)need * sizeof *trial_log);
     trial_log_cap = (int)need;
 }
 
-static void log_trial(int variant, int pair, int trial, const char *call, const Result *r)
+static void log_trial(const TrialId *id, const char *call, const Result *r)
 {
     if (trial_log_len >= trial_log_cap) log_full("trial log");
     TrialRecord *t = &trial_log[trial_log_len];
     memset(t, 0, sizeof *t);
     t->test    = current_test;
-    t->variant = variant;
-    t->pair    = pair;
+    t->variant = id->variant;
+    t->pair    = id->pair;
     t->seq     = trial_log_len;
-    t->trial   = trial;
+    t->trial   = id->trial;
     t->call    = call;
     t->r       = *r;
     t->has_exposure    = next_has_exposure;
@@ -112,12 +124,8 @@ static void log_trial(int variant, int pair, int trial, const char *call, const 
 static int new_pair(int a, int b)
 {
     if (pair_count == pair_cap) {
-        if (pair_cap > INT_MAX / 4) log_full("pair table");
-        const int cap = pair_cap ? 2 * pair_cap : 256;
-        PairInfo *grown = realloc(pair_info, (size_t)cap * sizeof *grown);
-        if (!grown) { perror("realloc"); exit(1); }
-        pair_info = grown;
-        pair_cap = cap;
+        pair_cap = grown_cap(pair_cap, 256, "pair table");
+        pair_info = xrealloc(pair_info, (size_t)pair_cap * sizeof *pair_info);
     }
     PairInfo *p = &pair_info[pair_count];
     p->test = current_test;
@@ -128,9 +136,17 @@ static int new_pair(int a, int b)
     return pair_count++;
 }
 
+/* One pass over a variant's input. */
+typedef struct {
+    u64 pass_items;   /* items per pass (elements, blocks or calls) */
+    int has_cond;
+    u64 cond_true;    /* items per pass whose source condition holds */
+    u64 hash;         /* fnv1a64() of the input buffer */
+} InputInfo;
+
 /* What each variant's rows describe, for the export: its label and work,
- * registered by emit_rows(), its input, registered by log_input() at setup,
- * and its test-specific parameters (log_param()).  One entry per (test,
+ * registered by emit_rows(), its input, registered by log_input() or
+ * log_cond_input() at setup, and its test-specific parameters (log_param()).  One entry per (test,
  * variant); the table grows outside measurements. */
 #define MAX_PARAMS 20
 
@@ -140,10 +156,7 @@ typedef struct {
     const char *label;       /* NULL until emit_rows() registers the row */
     Work        work;
     int         has_input;
-    u64         pass_items;  /* items per pass (elements, blocks or calls) */
-    int         has_cond;
-    u64         cond_true;   /* items per pass whose source condition holds */
-    u64         input_hash;  /* fnv1a64() of the input buffer */
+    InputInfo   input;
     unsigned    n_sites;
     unsigned    site_ones[T5_MAX_SITES]; /* ones in the first L bits */
     unsigned    site_period[T5_MAX_SITES];
@@ -167,21 +180,25 @@ static u64 fnv1a64(const u8 *p, size_t n)
     return h;
 }
 
-/* The entry for (current_test, variant), created zeroed on first use. */
-static VariantInfo *variant_entry(int variant)
+/* The entry for (current_test, variant), or NULL before its first use. */
+static VariantInfo *find_variant(int variant)
 {
     for (int i = 0; i < variant_count; i++)
         if (variant_info[i].test == current_test && variant_info[i].variant == variant)
             return &variant_info[i];
+    return NULL;
+}
+
+/* The entry for (current_test, variant), created zeroed on first use. */
+static VariantInfo *variant_entry(int variant)
+{
+    VariantInfo *v = find_variant(variant);
+    if (v) return v;
     if (variant_count == variant_cap) {
-        if (variant_cap > INT_MAX / 4) log_full("variant table");
-        const int cap = variant_cap ? 2 * variant_cap : 64;
-        VariantInfo *grown = realloc(variant_info, (size_t)cap * sizeof *grown);
-        if (!grown) { perror("realloc"); exit(1); }
-        variant_info = grown;
-        variant_cap = cap;
+        variant_cap = grown_cap(variant_cap, 64, "variant table");
+        variant_info = xrealloc(variant_info, (size_t)variant_cap * sizeof *variant_info);
     }
-    VariantInfo *v = &variant_info[variant_count++];
+    v = &variant_info[variant_count++];
     memset(v, 0, sizeof *v);
     v->test = current_test;
     v->variant = variant;
@@ -203,27 +220,41 @@ static void log_variant(int variant, const char *label, const Work *w)
     v->work = *w;
 }
 
-/* Records a variant's input before it is measured: pass_items items per
- * pass from buf, of which cond_true (when has_cond) meet the kernel's
- * source condition.  A variant measured in two pairs logs it once, or
- * twice with the same values. */
-static void log_input(int variant, const u8 *buf, size_t pass_items, int has_cond, u64 cond_true)
+static int same_input(const InputInfo *a, const InputInfo *b)
+{
+    return a->pass_items == b->pass_items && a->has_cond == b->has_cond &&
+           a->cond_true == b->cond_true && a->hash == b->hash;
+}
+
+/* Stores a variant's input.  A variant measured in two pairs logs it once,
+ * or twice with the same values. */
+static void record_input(int variant, const InputInfo *in)
 {
     VariantInfo *v = variant_entry(variant);
-    const u64 hash = fnv1a64(buf, pass_items);
-    if (!has_cond) cond_true = 0;
-    if (cond_true > pass_items ||
-        (v->has_input && (v->pass_items != pass_items || v->has_cond != has_cond ||
-                          v->cond_true != cond_true || v->input_hash != hash))) {
+    const int conflict = v->has_input && !same_input(&v->input, in);
+    if (conflict || in->cond_true > in->pass_items) {
         fprintf(stderr, "Internal error: test %d variant %d input logged twice or inconsistent\n",
                 current_test, variant);
         exit(1);
     }
-    v->has_input  = 1;
-    v->pass_items = pass_items;
-    v->has_cond   = has_cond;
-    v->cond_true  = cond_true;
-    v->input_hash = hash;
+    v->has_input = 1;
+    v->input = *in;
+}
+
+/* Records a variant's input before it is measured: pass_items items per
+ * pass from buf. */
+static void log_input(int variant, const u8 *buf, size_t pass_items)
+{
+    const InputInfo in = { pass_items, 0, 0, fnv1a64(buf, pass_items) };
+    record_input(variant, &in);
+}
+
+/* log_input() for a kernel with a data branch: cond_true of the items meet
+ * its source condition. */
+static void log_cond_input(int variant, const u8 *buf, size_t pass_items, u64 cond_true)
+{
+    const InputInfo in = { pass_items, 1, cond_true, fnv1a64(buf, pass_items) };
+    record_input(variant, &in);
 }
 
 /* Records one named parameter of a variant (exported in its "params"
@@ -291,7 +322,8 @@ static int pair_a_first(int k)
         memset(&t_, 0, sizeof t_);                              \
         prepare;                                                \
         MEASURE_ONCE(t_, call);                                 \
-        log_trial((variant), (pair), (k), #call, &t_);          \
+        const TrialId id_ = { (variant), (pair), (k) };         \
+        log_trial(&id_, #call, &t_);                            \
     } while (0)
 
 #define MEASURE_TRAINED(variant, pair, k, call)                 \
@@ -343,13 +375,30 @@ typedef struct {
     unsigned open_mask;
 } PairStats;
 
+static int trial_is(const TrialRecord *t, int pair, int variant, int k)
+{
+    return t->pair == pair && t->variant == variant && t->trial == k;
+}
+
 static const TrialRecord *find_trial(int pair, int variant, int k)
 {
     for (int i = 0; i < trial_log_len; i++)
-        if (trial_log[i].pair == pair && trial_log[i].variant == variant &&
-            trial_log[i].trial == k)
-            return &trial_log[i];
+        if (trial_is(&trial_log[i], pair, variant, k)) return &trial_log[i];
     return NULL;
+}
+
+/* Adds one trial pair: its times, and its counter deltas if both trials
+ * read their counters. */
+static void add_trial_pair(PairStats *s, const Result *a, const Result *b)
+{
+    s->pairs++;
+    s->ms_a += a->time_ms;
+    s->ms_b += b->time_ms;
+    if (a->perf_status != PERF_OK || b->perf_status != PERF_OK) return;
+    s->valid++;
+    s->open_mask &= a->open_mask & b->open_mask;
+    for (int c = 0; c < CTR_COUNT; c++)
+        s->delta[c] += (double)b->counts[c] - (double)a->counts[c];
 }
 
 static PairStats pair_stats(int pair)
@@ -362,14 +411,7 @@ static PairStats pair_stats(int pair)
         const TrialRecord *a = find_trial(pair, p->a, k);
         const TrialRecord *b = find_trial(pair, p->b, k);
         if (!a || !b) break;
-        s.pairs++;
-        s.ms_a += a->r.time_ms;
-        s.ms_b += b->r.time_ms;
-        if (a->r.perf_status != PERF_OK || b->r.perf_status != PERF_OK) continue;
-        s.valid++;
-        s.open_mask &= a->r.open_mask & b->r.open_mask;
-        for (int c = 0; c < CTR_COUNT; c++)
-            s.delta[c] += (double)b->r.counts[c] - (double)a->r.counts[c];
+        add_trial_pair(&s, &a->r, &b->r);
     }
     if (!s.valid) s.open_mask = 0;
     return s;

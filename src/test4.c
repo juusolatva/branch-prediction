@@ -47,9 +47,8 @@ static void run_test4(FILE *report)
 {
     seed_test(4);
     const size_t len = size;
-    u8 *sorted   = malloc(len);
-    u8 *shuffled = malloc(len);
-    if (!sorted || !shuffled) { perror("malloc"); exit(1); }
+    u8 *sorted   = xmalloc(len);
+    u8 *shuffled = xmalloc(len);
     prepare_threshold(sorted, shuffled, len);
     u64 above = 0;
     const u64 want = threshold_reference(sorted, len, reps, &above);
@@ -69,7 +68,7 @@ static void run_test4(FILE *report)
         { "Shuffled + branchless", none, NULL },
     };
     for (int v = 0; v < 4; v++)
-        log_input(v, v < 2 ? sorted : shuffled, len, 1, above);
+        log_cond_input(v, v < 2 ? sorted : shuffled, len, above);
     int pb;
     int ps;
     int pr;
@@ -87,17 +86,20 @@ static void run_test4(FILE *report)
         check_results(v, rows[v].label, want);
 
     const Work work = { (u64)len * reps, "elem" };
-    emit_rows(report, "Test 4 — Branch vs Branchless",
-              "Same sum via Test 1's branch kernel and an arithmetic mask, on sorted and "
-              "shuffled copies of one byte array. A branchless vs branch ratio below 1 "
-              "means branchless is faster.",
-              rows, 4, &work);
+    const RowTable table = {
+        "Test 4 — Branch vs Branchless",
+        "Same sum via Test 1's branch kernel and an arithmetic mask, on sorted and "
+        "shuffled copies of one byte array. A branchless vs branch ratio below 1 "
+        "means branchless is faster.",
+        rows, 4, &work
+    };
+    emit_rows(report, &table);
     emit_pair_ratio(report, "\n  Branch, shuffled vs sorted:     ",
-                    "Branch, shuffled vs sorted", pb, "");
+                    "Branch, shuffled vs sorted", pb);
     emit_pair_ratio(report, "  Sorted, branchless vs branch:   ",
-                    "Sorted, branchless vs branch", ps, "");
+                    "Sorted, branchless vs branch", ps);
     emit_pair_ratio(report, "  Shuffled, branchless vs branch: ",
-                    "Shuffled, branchless vs branch", pr, "");
+                    "Shuffled, branchless vs branch", pr);
     print_pair_cost(report, pb);
     emit_threshold_note(report, note);
     printf("\n");

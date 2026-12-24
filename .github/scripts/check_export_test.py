@@ -178,35 +178,49 @@ class ThroughputTests(unittest.TestCase):
         rows, their trials and pair record gone, sequences renumbered."""
         records = copy.deepcopy(self.records)
         rows = [r for r in records if r['type'] == 'variant' and r['test'] == 7]
-        last = max(rows, key=lambda r: r['variant'])['params']
-        cell = (last['N'], last['placement'], last['spacing'])
-        gone = {r['variant'] for r in rows if r['params']['kind'] in kinds and
-                (r['params']['N'], r['params']['placement'], r['params']['spacing']) == cell}
-        stay = sorted(r['variant'] for r in rows if r['variant'] not in gone)
-        renumber = {old: new for new, old in enumerate(stay + sorted(gone))}
-        out = []
-        for r in records:
-            if r['type'] in ('trial', 'pair') and r['test'] == 7 and (
-                    r.get('variant') in gone or r.get('a') in gone):
-                continue
-            if r.get('test') == 7:
-                for key in ('variant', 'a', 'b'):
-                    if key in r:
-                        r[key] = renumber[r[key]]
-            if r['type'] == 'variant' and r['test'] == 7 and r['variant'] >= len(stay):
-                r.update(kernel=None, work=0)
-                r['params'].update(skipped=1, reason=2, entry=0)
-            out.append(r)
-        trials = [r for r in out if r['type'] == 'trial']
-        for seq, t in enumerate(trials):
-            t['seq'] = seq
-        pairs = [r for r in out if r['type'] == 'pair']
-        for n, pr in enumerate(pairs):
-            for t in trials:
-                if t['pair'] == pr['pair']:
-                    t['pair'] = n
-            pr['pair'] = n
+        gone = self.last_geometry(rows, kinds)
+        stay = {r['variant'] for r in rows} - gone
+        renumber = {old: new for new, old in enumerate(sorted(stay) + sorted(gone))}
+        out = [r for r in records if not self.belongs_to(r, gone)]
+        self.renumber_variants([r for r in out if r.get('test') == 7], renumber)
+        self.mark_skipped(r for r in rows if r['variant'] >= len(stay))
+        self.renumber_sequences(out)
         return out
+
+    @staticmethod
+    def mark_skipped(rows):
+        for r in rows:
+            r.update(kernel=None, work=0)
+            r['params'].update(skipped=1, reason=2, entry=0)
+
+    @staticmethod
+    def last_geometry(rows, kinds):
+        """The variants of these kinds with the last row's N, P and S."""
+        def geometry(row):
+            return [row['params'][key] for key in ('N', 'placement', 'spacing')]
+        last = geometry(max(rows, key=lambda r: r['variant']))
+        return {r['variant'] for r in rows if r['params']['kind'] in kinds and geometry(r) == last}
+
+    @staticmethod
+    def belongs_to(record, variants):
+        """Whether a record is a trial or the pair of these Test 7 variants."""
+        return record['type'] in ('trial', 'pair') and record['test'] == 7 and (
+            record.get('variant') in variants or record.get('a') in variants)
+
+    @staticmethod
+    def renumber_variants(records, renumber):
+        for r in records:
+            r.update({key: renumber[r[key]] for key in ('variant', 'a', 'b') if key in r})
+
+    @staticmethod
+    def renumber_sequences(records):
+        """Numbers the trials and pairs from 0 again, in their order."""
+        pairs = [r for r in records if r['type'] == 'pair']
+        ids = {r['pair']: n for n, r in enumerate(pairs)}
+        for r in pairs:
+            r['pair'] = ids[r['pair']]
+        for seq, t in enumerate(r for r in records if r['type'] == 'trial'):
+            t.update(seq=seq, pair=ids.get(t['pair'], t['pair']))
 
     def test_one_skipped_pair_per_geometry(self):
         for kinds in ((0, 1), (2, 3)):

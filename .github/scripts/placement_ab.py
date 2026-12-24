@@ -66,6 +66,12 @@ def granule_from(value, where):
     return granule
 
 
+def directory_granule(directory):
+    """The granule placement-ab.sh recorded; older archives have none."""
+    path = directory / 'granule.txt'
+    return granule_from(path.read_text().strip(), path) if path.exists() else 64
+
+
 def env_granule():
     return granule_from(os.environ.get('PLACEMENT_GRANULE', '64'), 'PLACEMENT_GRANULE')
 
@@ -94,44 +100,49 @@ def summary_line(manifest, granule=64):
     return ' '.join(f'{k}={symbols[k] % granule}' for k in KERNELS if k in symbols)
 
 
+def normalized(line, arm):
+    """An objdump line's instruction without what a whole-text shift may
+    change, or None for padding and lines that are no instruction."""
+    if not re.match(r'^\s*[0-9a-f]+:\s', line):
+        return None
+    # On AArch64 '#' starts an immediate operand and comments start with '//';
+    # in x86-64 AT&T syntax '#' only starts a comment.
+    comment = r'\s+//.*$' if arm else r'\s+(#|//).*$'
+    insn = re.sub(r'^\s*[0-9a-f]+:\s*', '', line)
+    insn = re.sub(comment, '', insn)                          # objdump comments
+    insn = re.sub(r'\b(cs|ds)\s+', '', insn)                  # JCC padding prefixes
+    if re.fullmatch(r'(data16\s+)*(nop[wl]?|xchg\s+%ax,%ax)\b.*', insn):
+        return None
+    insn = re.sub(r'\b[0-9a-f]+ <[^>]+>', 'ADDR', insn)       # branch/adrp targets
+    insn = re.sub(r'-?0x[0-9a-f]+\(%rip\)', 'DISP(%rip)', insn)
+    if not arm:
+        # Non-PIE builds address static data absolutely: a displacement
+        # without a base register (call *0x41b3a0(,%rax,8)) or a bare
+        # memory operand (mov 0x41b3a0,%eax). Immediates ($0x…) and
+        # displacements from a base register stay.
+        insn = re.sub(r'(?<![\w$])-?0x[0-9a-f]+(?=\(,|,|$)', 'ABS', insn)
+    # objdump pads the mnemonic column only when no prefix precedes it,
+    # so stripping a padding prefix leaves different spacing.
+    return re.sub(r'\s+', ' ', insn).strip()
+
+
 def kernels(binary):
     """Kernel instructions, with everything a whole-text shift may change
     removed: addresses, branch targets, PC-relative displacements, and the
     assembler's JCC padding (nops and redundant segment prefixes)."""
     names = '|'.join(re.escape(k) for k in KERNELS if k != 'leaf_0')
     names += r'|pattern_sites_\d+|leaf_\d+'
+    wanted = re.compile(rf'({names})(\.[^>]*)?')
     dump = subprocess.check_output([os.environ.get('OBJDUMP', 'objdump'), '-d', '--no-show-raw-insn',
                                     binary], text=True)
-    # On AArch64 '#' starts an immediate operand and comments start with '//';
-    # in x86-64 AT&T syntax '#' only starts a comment.
     arm = re.search(r'file format \S*aarch64', dump[:1000]) is not None
-    comment = r'\s+//.*$' if arm else r'\s+(#|//).*$'
-    out, inside = [], False
-    for line in dump.splitlines():
-        header = re.match(r'^[0-9a-f]+ <([^>]+)>:$', line)
-        if header:
-            inside = re.fullmatch(rf'({names})(\.[^>]*)?', header.group(1)) is not None
-            if inside:
-                out.append(header.group(1) + ':')
-            continue
-        if not inside or not re.match(r'^\s*[0-9a-f]+:\s', line):
-            continue
-        insn = re.sub(r'^\s*[0-9a-f]+:\s*', '', line)
-        insn = re.sub(comment, '', insn)                          # objdump comments
-        insn = re.sub(r'\b(cs|ds)\s+', '', insn)                  # JCC padding prefixes
-        if re.fullmatch(r'(data16\s+)*(nop[wl]?|xchg\s+%ax,%ax)\b.*', insn):
-            continue
-        insn = re.sub(r'\b[0-9a-f]+ <[^>]+>', 'ADDR', insn)       # branch/adrp targets
-        insn = re.sub(r'-?0x[0-9a-f]+\(%rip\)', 'DISP(%rip)', insn)
-        if not arm:
-            # Non-PIE builds address static data absolutely: a displacement
-            # without a base register (call *0x41b3a0(,%rax,8)) or a bare
-            # memory operand (mov 0x41b3a0,%eax). Immediates ($0x…) and
-            # displacements from a base register stay.
-            insn = re.sub(r'(?<![\w$])-?0x[0-9a-f]+(?=\(,|,|$)', 'ABS', insn)
-        # objdump pads the mnemonic column only when no prefix precedes it,
-        # so stripping a padding prefix leaves different spacing.
-        out.append(re.sub(r'\s+', ' ', insn).strip())
+    # Text before the first "<symbol>:" line, then each symbol and its lines.
+    _, *parts = re.split(r'^[0-9a-f]+ <([^>]+)>:$', dump, flags=re.M)
+    out = []
+    for name, body in zip(parts[::2], parts[1::2]):
+        if wanted.fullmatch(name):
+            out.append(f'{name}:')
+            out.extend(filter(None, (normalized(line, arm) for line in body.splitlines())))
     if not out:
         raise SystemExit(f'{binary}: no kernels found')
     return '\n'.join(out) + '\n'
@@ -168,42 +179,61 @@ def spread(values):
     return {'min': values[0], 'max': values[-1], 'n': len(values)}
 
 
-def load_run(path):
-    rows = [json.loads(line) for line in path.open()]
-    meta = rows[0]
-    variants = {(v['test'], v['variant']): v for v in rows if v['type'] == 'variant'}
-    trials = collections.defaultdict(list)
-    for t in rows:
-        if t['type'] == 'trial':
-            trials[t['test'], t['variant']].append(t)
-    metrics, measured = {}, {}  # metric -> value, metric -> kernels it measures
-    shared = collections.defaultdict(list)  # Tests 7-8 replicas share a ratio label
-    for p in rows:
-        if p['type'] != 'pair':
-            continue
-        label = f"T{p['test']} {p['ratio_label']}"
-        kernels_ = {variants[p['test'], p[side]]['kernel'] for side in ('a', 'b')}
-        if p['slowdown'] is not None:
-            shared[f'ratio: {label}'].append(p['slowdown'])
-        measured[f'ratio: {label}'] = kernels_
-        if p['effective_cost'] is not None and p['cost_status'] == 'resolved':
-            metrics[f'cost: {label}'] = p['effective_cost']
-            measured[f'cost: {label}'] = kernels_
-    for name, values in shared.items():  # one pair, or the median over replicas as reported
-        if not values:
-            continue
-        values.sort()
-        n = len(values)
-        metrics[name] = values[n // 2] if n % 2 else (values[n // 2 - 1] + values[n // 2]) / 2
-    for key, ts in trials.items():
-        rep = sorted(ts, key=lambda t: t['time_ms'])[(len(ts) - 1) // 2]
-        v = variants[key]
+def of_type(rows, kind):
+    return [r for r in rows if r['type'] == kind]
+
+
+def by_variant(trials):
+    """The trials of each (test, variant)."""
+    groups = collections.defaultdict(list)
+    for t in trials:
+        groups[t['test'], t['variant']].append(t)
+    return groups
+
+
+def median(values):
+    values = sorted(values)
+    n = len(values)
+    return values[n // 2] if n % 2 else (values[n // 2 - 1] + values[n // 2]) / 2
+
+
+class Run:
+    """One export's metrics: their values, and the kernels each measures."""
+
+    def __init__(self, path):
+        rows = [json.loads(line) for line in path.open()]
+        self.meta = rows[0]
+        self.values = {}    # metric -> value; one without a value is missing
+        self.measured = {}  # metric -> kernels it measures
+        self.variants = {(v['test'], v['variant']): v for v in of_type(rows, 'variant')}
+        self.add_pairs(of_type(rows, 'pair'))
+        for key, trials in by_variant(of_type(rows, 'trial')).items():
+            self.add_cycles(key, trials)
+
+    def add_pairs(self, pairs):
+        shared = collections.defaultdict(list)  # Tests 7-8 replicas share a ratio label
+        for p in pairs:
+            label = f"T{p['test']} {p['ratio_label']}"
+            kernels_ = {self.variants[p['test'], p[side]]['kernel'] for side in ('a', 'b')}
+            self.measured[f'ratio: {label}'] = kernels_
+            if p['slowdown'] is not None:
+                shared[f'ratio: {label}'].append(p['slowdown'])
+            if p['effective_cost'] is not None and p['cost_status'] == 'resolved':
+                self.values[f'cost: {label}'] = p['effective_cost']
+                self.measured[f'cost: {label}'] = kernels_
+        for name, values in shared.items():  # one pair, or the median over replicas as reported
+            self.values[name] = median(values)
+
+    def add_cycles(self, key, trials):
+        """Cycles per item of a variant's representative (median) trial."""
+        rep = sorted(trials, key=lambda t: t['time_ms'])[(len(trials) - 1) // 2]
         cycles = (rep.get('counts') or {}).get('cycles')
-        if cycles is not None and rep.get('perf_status') == 'ok':
-            name = f"cycles/item: T{key[0]} {v['kernel']} {v['label'].strip()}"
-            metrics[name] = cycles / v['work']
-            measured[name] = {v['kernel']}
-    return meta, metrics, measured
+        if cycles is None or rep.get('perf_status') != 'ok':
+            return
+        v = self.variants[key]
+        name = f"cycles/item: T{key[0]} {v['kernel']} {v['label'].strip()}"
+        self.values[name] = cycles / v['work']
+        self.measured[name] = {v['kernel']}
 
 
 def chance_separation(rounds):
@@ -213,118 +243,190 @@ def chance_separation(rounds):
     return 2 / math.comb(2 * rounds, rounds)
 
 
-def analyze(directory):
-    directory = Path(directory)
-    granule_file = directory / 'granule.txt'
-    granule = (granule_from(granule_file.read_text().strip(), granule_file)
-               if granule_file.exists() else 64)
-    unit = GRANULES[granule]
-    placements = {}  # pad -> signature (every symbol)
-    offsets_by_pad = {}  # pad -> kernel -> line offsets of it and its callees
-    measured = {}  # metric -> kernels it measures
-    offsets_text = {}  # pad -> summary line
-    shifts = {}  # pad -> sum_threshold link address
-    values = collections.defaultdict(lambda: collections.defaultdict(dict))  # metric, pad, round
-    runs_by_pad = collections.defaultdict(set)
-    metas = []
-    for path in sorted(directory.glob('round-*-pad-*.jsonl')):
-        match = RUN_NAME.fullmatch(path.stem)
-        if not match:
-            continue
-        round_, pad = int(match.group(1)), int(match.group(2))
-        runs_by_pad[pad].add(round_)
-        manifest = json.loads(path.with_suffix('.code.json').read_text())
-        placements.setdefault(pad, signature(manifest, granule))
-        offsets_text.setdefault(pad, summary_line(manifest, granule))
-        offsets_by_pad.setdefault(pad, kernel_offsets(manifest, granule))
-        shifts.setdefault(pad, next(s['link_address'] for s in manifest['symbols']
-                                    if s['kernel'] == 'sum_threshold'))
-        if placements[pad] != signature(manifest, granule):
-            raise SystemExit(f'{path.name}: placement differs from other runs of pad {pad}')
-        meta, metrics, run_measured = load_run(path)
-        if not meta.get('results_ok'):
-            raise SystemExit(f'{path.name}: results_ok is false')
-        metas.append(meta)
-        for name, kernels_ in run_measured.items():
-            if measured.setdefault(name, kernels_) != kernels_:
-                raise SystemExit(f'{path.name}: {name} measures other kernels than in other runs')
-        for name, value in metrics.items():
-            values[name][pad][round_] = value
-    if not placements:
-        raise SystemExit(f'{directory}: no round-R-pad-P.jsonl runs')
-    pads = sorted(placements)
-    pairs = [(a, b) for i, a in enumerate(pads) for b in pads[i + 1:]]
-    if len({frozenset(rounds) for rounds in runs_by_pad.values()}) != 1:
-        raise SystemExit(f'{directory}: the pads were not run in the same rounds')
-    rows, incomplete = [], []
-    for name, by_pad in sorted(values.items()):
-        if any(set(by_pad.get(pad, {})) != runs_by_pad[pad] for pad in pads):
-            incomplete.append(name)
-            continue
-        ranges = {pad: spread(by_pad[pad].values()) for pad in pads}
-        mid = {pad: (r['min'] + r['max']) / 2 for pad, r in ranges.items()}
-        separated = [(a, b) for a, b in pairs
-                     if (ranges[a]['max'] < ranges[b]['min'] or ranges[b]['max'] < ranges[a]['min'])
-                     and abs(mid[a] - mid[b]) >= MIN_CHANGE * min(abs(mid[a]), abs(mid[b]))]
-        kernels_ = sorted(measured[name])
-        if all(k in offsets_by_pad[pad] for k in kernels_ for pad in pads):
-            key = {pad: tuple(offsets_by_pad[pad][k] for k in kernels_) for pad in pads}
-            basis = kernels_
-        else:
-            key, basis = placements, None  # kernels outside the manifest: every symbol
-        by_key = collections.defaultdict(list)  # pads with equal offsets of the measured kernels
-        for pad in pads:
-            by_key[key[pad]].append(pad)
-        groups = list(by_key.values())
-        moved = [(a, b) for a, b in pairs if key[a] != key[b]]
-        if any(key[a] == key[b] for a, b in separated):
-            verdict = 'same-offset pair separated'
-        elif separated and len(separated) == len(moved):
-            verdict = f'{unit} offset'
-        elif separated:
-            verdict = 'partial'
-        else:
-            verdict = 'none'
-        mids = list(mid.values())
-        within = max((r['max'] - r['min']) / ((r['max'] + r['min']) / 2)
-                     for r in ranges.values() if r['max'] + r['min'])
-        between = (max(mids) - min(mids)) / min(mids) if min(mids) else 0.0
-        rows.append(dict(metric=name, kernels=basis, groups=groups, ranges=ranges,
-                         separated=separated, verdict=verdict,
-                         within_fraction=within, between_fraction=between))
-    rounds = sorted({int(RUN_NAME.fullmatch(p.stem).group(1))
-                     for p in directory.glob('round-*-pad-*.jsonl') if RUN_NAME.fullmatch(p.stem)})
-    # The pad header (-include placement-pad-P.h) is the only intended difference.
-    flags = {re.sub(r'\s*-include placement-pad-\d+\.h', '', m.get('build_flags') or '')
-             for m in metas}
-    if len(flags) != 1:
-        raise SystemExit(f'{directory}: the runs record different build flags')
-    summary = dict(granule=granule, host=metas[0].get('cpu'), compiler=metas[0].get('compiler'),
-                   commit=metas[0].get('commit'), build_flags=flags.pop(),
-                   rounds=len(rounds), runs=len(metas),
-                   placements={str(p): offsets_text[p] for p in pads},
-                   signatures={str(p): placements[p] for p in pads},
-                   shift_bytes={str(p): shifts[p] - shifts[pads[0]] for p in pads},
-                   min_change=MIN_CHANGE, chance_separation=chance_separation(len(rounds)),
-                   metrics=rows, incomplete=incomplete)
-    (directory / 'analysis.json').write_text(json.dumps(summary, indent=2) + '\n')
+class Placement:
+    """Where one pad's builds put the kernels."""
 
+    def __init__(self, manifest, granule):
+        self.signature = signature(manifest, granule)   # every symbol
+        self.offsets = kernel_offsets(manifest, granule)
+        self.text = summary_line(manifest, granule)
+        self.address = next(s['link_address'] for s in manifest['symbols']
+                            if s['kernel'] == 'sum_threshold')
+
+
+class Experiment:
+    """All runs of a placement A/B directory."""
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.granule = directory_granule(directory)
+        self.unit = GRANULES[self.granule]
+        self.placements = {}  # pad -> Placement
+        self.measured = {}    # metric -> kernels it measures
+        self.values = collections.defaultdict(lambda: collections.defaultdict(dict))  # metric, pad, round
+        self.rounds = collections.defaultdict(set)  # pad -> rounds
+        self.metas = []
+        self.add_runs()
+        self.pads = sorted(self.placements)
+        self.pairs = [(a, b) for i, a in enumerate(self.pads) for b in self.pads[i + 1:]]
+
+    def add_runs(self):
+        for path in sorted(self.directory.glob('round-*-pad-*.jsonl')):
+            match = RUN_NAME.fullmatch(path.stem)
+            if match:
+                self.add_run(path, int(match.group(1)), int(match.group(2)))
+        if not self.placements:
+            raise SystemExit(f'{self.directory}: no round-R-pad-P.jsonl runs')
+        if len({frozenset(rounds) for rounds in self.rounds.values()}) != 1:
+            raise SystemExit(f'{self.directory}: the pads were not run in the same rounds')
+
+    def add_run(self, path, round_, pad):
+        self.rounds[pad].add(round_)
+        placement = Placement(json.loads(path.with_suffix('.code.json').read_text()), self.granule)
+        if self.placements.setdefault(pad, placement).signature != placement.signature:
+            raise SystemExit(f'{path.name}: placement differs from other runs of pad {pad}')
+        run = Run(path)
+        if not run.meta.get('results_ok'):
+            raise SystemExit(f'{path.name}: results_ok is false')
+        self.metas.append(run.meta)
+        self.add_measured(path, run)
+        for name, value in run.values.items():
+            self.values[name][pad][round_] = value
+
+    def add_measured(self, path, run):
+        """A metric must measure the same kernels in every run."""
+        for name, kernels_ in run.measured.items():
+            if self.measured.setdefault(name, kernels_) != kernels_:
+                raise SystemExit(f'{path.name}: {name} measures other kernels than in other runs')
+
+    def complete(self, name):
+        """Whether the metric has a value from every round of every pad."""
+        return all(set(self.values[name].get(pad, {})) == self.rounds[pad] for pad in self.pads)
+
+    def build_flags(self):
+        """The one set of flags all runs were built with, besides the pad
+        header (-include placement-pad-P.h), the only intended difference."""
+        flags = {re.sub(r'\s*-include placement-pad-\d+\.h', '', m.get('build_flags') or '')
+                 for m in self.metas}
+        if len(flags) != 1:
+            raise SystemExit(f'{self.directory}: the runs record different build flags')
+        return flags.pop()
+
+    def offset_keys(self, kernels_):
+        """Per pad, what two pads must share to place these kernels alike,
+        and the kernels that decide it: None (every symbol) when one is not in
+        the manifest."""
+        if all(k in p.offsets for k in kernels_ for p in self.placements.values()):
+            return {pad: tuple(p.offsets[k] for k in kernels_)
+                    for pad, p in self.placements.items()}, kernels_
+        return {pad: p.signature for pad, p in self.placements.items()}, None
+
+
+def midpoint(r):
+    return (r['min'] + r['max']) / 2
+
+
+def is_separated(a, b):
+    """Whether two ranges are disjoint and at least MIN_CHANGE apart."""
+    if a['max'] >= b['min'] and b['max'] >= a['min']:
+        return False
+    return abs(midpoint(a) - midpoint(b)) >= MIN_CHANGE * min(abs(midpoint(a)), abs(midpoint(b)))
+
+
+def verdict_of(separated, pairs, key, unit):
+    """What the separated pairs of pads have in common; key gives each pad's
+    offsets."""
+    if any(key[a] == key[b] for a, b in separated):
+        return 'same-offset pair separated'
+    if not separated:
+        return 'none'
+    moved = [(a, b) for a, b in pairs if key[a] != key[b]]
+    return f'{unit} offset' if len(separated) == len(moved) else 'partial'
+
+
+def pads_by_key(key):
+    """The pads that share each key, in pad order."""
+    groups = collections.defaultdict(list)
+    for pad in sorted(key):
+        groups[key[pad]].append(pad)
+    return list(groups.values())
+
+
+def spread_within(ranges):
+    """The largest range over its midpoint."""
+    return max((r['max'] - r['min']) / midpoint(r) for r in ranges if r['max'] + r['min'])
+
+
+def spread_between(ranges):
+    """The spread of the midpoints over the smallest."""
+    mids = [midpoint(r) for r in ranges]
+    return (max(mids) - min(mids)) / min(mids) if min(mids) else 0.0
+
+
+def compare(experiment, name):
+    """One metric's ranges over the rounds and its verdict."""
+    ranges = {pad: spread(experiment.values[name][pad].values()) for pad in experiment.pads}
+    separated = [(a, b) for a, b in experiment.pairs if is_separated(ranges[a], ranges[b])]
+    key, basis = experiment.offset_keys(sorted(experiment.measured[name]))
+    return dict(metric=name, kernels=basis, groups=pads_by_key(key), ranges=ranges,
+                separated=separated,
+                verdict=verdict_of(separated, experiment.pairs, key, experiment.unit),
+                within_fraction=spread_within(ranges.values()),
+                between_fraction=spread_between(ranges.values()))
+
+
+def summarize(experiment):
+    """analysis.json's contents."""
+    names = sorted(experiment.values)
+    rows = [compare(experiment, name) for name in names if experiment.complete(name)]
+    meta, pads, placements = experiment.metas[0], experiment.pads, experiment.placements
+    rounds = len(experiment.rounds[pads[0]])
+    return dict(granule=experiment.granule, host=meta.get('cpu'), compiler=meta.get('compiler'),
+                commit=meta.get('commit'), build_flags=experiment.build_flags(),
+                rounds=rounds, runs=len(experiment.metas),
+                placements={str(p): placements[p].text for p in pads},
+                signatures={str(p): placements[p].signature for p in pads},
+                shift_bytes={str(p): placements[p].address - placements[pads[0]].address
+                             for p in pads},
+                min_change=MIN_CHANGE, chance_separation=chance_separation(rounds),
+                metrics=rows, incomplete=[name for name in names if not experiment.complete(name)])
+
+
+def print_placements(experiment, summary):
+    unit, placements = experiment.unit, summary['placements']
     print(f"# Placement A/B: {summary['host']}\n")
     print(f"{summary['runs']} runs, {summary['rounds']} rounds, compiler {summary['compiler']}, "
           f"commit {summary['commit']}.\n")
     print(f"Build flags (besides the pad header): `{summary['build_flags']}`.\n")
-    print(f'| Pad (bytes) | Shift (bytes) | Kernel {unit} offsets (link address % {granule}) |\n'
+    print(f'| Pad (bytes) | Shift (bytes) | Kernel {unit} offsets (link address % {experiment.granule}) |\n'
           '| ---: | ---: | --- |')
-    for pad in pads:
-        print(f"| {pad} | {summary['shift_bytes'][str(pad)]} | {offsets_text[pad]} |")
-    for pad in pads:
-        same = [p for p in pads if p > pad and placements[p] == placements[pad]]
-        if same and all(placements[q] != placements[pad] for q in pads if q < pad):
-            print(f'\nPad {pad} and pad(s) {", ".join(map(str, same))} share {unit} offsets at '
+    for pad, text in placements.items():
+        print(f"| {pad} | {summary['shift_bytes'][pad]} | {text} |")
+    controls = collections.defaultdict(list)
+    for pad, sig in summary['signatures'].items():
+        controls[sig].append(pad)
+    for pad, *same in controls.values():
+        if same:
+            print(f'\nPad {pad} and pad(s) {", ".join(same)} share {unit} offsets at '
                   'other absolute addresses (controls).')
-    order = {f'{unit} offset': 0, 'partial': 1, 'same-offset pair separated': 2}
-    shown = sorted((r for r in rows if r['verdict'] != 'none'),
-                   key=lambda r: (order[r['verdict']], -r['between_fraction']))
+
+
+def print_metric(row):
+    cells = ' | '.join(f"{r['min']:.3f}–{r['max']:.3f}" for r in row['ranges'].values())
+    pairs_text = ', '.join(f'{a}/{b}' for a, b in row['separated'])
+    groups = ' '.join('{' + ','.join(map(str, g)) + '}' for g in row['groups'])
+    if row['kernels'] is None:
+        groups += ' (all symbols)'
+    print(f"| {row['metric']} | {cells} | {groups} | {pairs_text} | {row['verdict']} | "
+          f"{100 * row['between_fraction']:.1f}% | {100 * row['within_fraction']:.1f}% |")
+
+
+def print_separated(experiment, summary):
+    """The table of metrics with a separated pair, strongest verdict first."""
+    unit, pads = experiment.unit, experiment.pads
+    rank = {f'{unit} offset': 0, 'partial': 1, 'same-offset pair separated': 2}
+    shown = sorted((r for r in summary['metrics'] if r['verdict'] != 'none'),
+                   key=lambda r: (rank[r['verdict']], -r['between_fraction']))
     print('\nMetrics with a separated pair of placements (ranges over the rounds disjoint, '
           f'midpoints at least {100 * MIN_CHANGE:.0f}% apart). '
           'Offsets are those of the kernels the metric measures (Test 3: the caller and its '
@@ -335,25 +437,23 @@ def analyze(directory):
     header = ' | '.join(f'pad {p}' for p in pads)
     print(f'| Metric | {header} | Groups | Separated pairs | Verdict | Between | Within |\n| --- |'
           + ' ---: |' * len(pads) + ' --- | --- | --- | ---: | ---: |')
-    for r in shown:
-        cells = ' | '.join(f"{r['ranges'][p]['min']:.3f}–{r['ranges'][p]['max']:.3f}" for p in pads)
-        pairs_text = ', '.join(f'{a}/{b}' for a, b in r['separated'])
-        groups = ' '.join('{' + ','.join(map(str, g)) + '}' for g in r['groups'])
-        if r['kernels'] is None:
-            groups += ' (all symbols)'
-        print(f"| {r['metric']} | {cells} | {groups} | {pairs_text} | {r['verdict']} | "
-              f"{100 * r['between_fraction']:.1f}% | {100 * r['within_fraction']:.1f}% |")
+    for row in shown:
+        print_metric(row)
     if not shown:
         print('| (none) |' + ' |' * (len(pads) + 5))
+
+
+def print_totals(experiment, summary):
+    unit, rows = experiment.unit, summary['metrics']
     counts = collections.Counter(r['verdict'] for r in rows)
     print(f"\nOf {len(rows)} metrics: {counts[f'{unit} offset']} {unit} offset, {counts['partial']} "
           f"partial, {counts['same-offset pair separated']} same-offset pair separated, "
-          f"{counts['none']} none; {len(incomplete)} incomplete (missing from some run, "
+          f"{counts['none']} none; {len(summary['incomplete'])} incomplete (missing from some run, "
           'no verdict). Between: spread of the placement midpoints over the smallest; '
           'Within: the largest range over its midpoint within one placement. With few rounds a '
           'separated metric is a candidate, not a proof: confirm it with more rounds or on a '
           'second day.')
-    chance = summary['chance_separation']
+    chance, pairs = summary['chance_separation'], experiment.pairs
     expected = chance * len(rows) * len(pairs)
     print(f"\nChance: with {summary['rounds']} rounds, two placements without a real difference "
           f'have disjoint ranges with probability {100 * chance:.3g}% (2 of C(2r, r) orderings), '
@@ -362,24 +462,36 @@ def analyze(directory):
           'metrics of one kernel are correlated, so they are not independent tests.')
 
 
+def analyze(directory):
+    experiment = Experiment(Path(directory))
+    summary = summarize(experiment)
+    (experiment.directory / 'analysis.json').write_text(json.dumps(summary, indent=2) + '\n')
+    print_placements(experiment, summary)
+    print_separated(experiment, summary)
+    print_totals(experiment, summary)
+
+
+def load_manifest(path):
+    return json.loads(Path(path).read_text())
+
+
+# Command -> its arguments' count and what it does with them.
+COMMANDS = {
+    'signature': (1, lambda path: print(signature(load_manifest(path), env_granule()))),
+    'summary': (1, lambda path: print(summary_line(load_manifest(path), env_granule()))),
+    'kernels': (1, lambda path: sys.stdout.write(kernels(path))),
+    'order': (2, lambda builds, rounds: order(int(builds), int(rounds))),
+    'analyze': (1, analyze),
+}
+
+
 def main():
-    commands = {'signature': 3, 'summary': 3, 'kernels': 3, 'analyze': 3, 'order': 4}
-    if len(sys.argv) < 2 or commands.get(sys.argv[1]) != len(sys.argv):
+    command, *arguments = sys.argv[1:] or ['']
+    count, run = COMMANDS.get(command, (None, None))
+    if len(arguments) != count:
         print(__doc__, file=sys.stderr)
         return 2
-    command, argument = sys.argv[1:3]
-    if command == 'order':
-        order(int(argument), int(sys.argv[3]))
-    elif command == 'signature':
-        granule = env_granule()
-        print(signature(json.loads(Path(argument).read_text()), granule))
-    elif command == 'summary':
-        granule = env_granule()
-        print(summary_line(json.loads(Path(argument).read_text()), granule))
-    elif command == 'kernels':
-        sys.stdout.write(kernels(argument))
-    else:
-        analyze(argument)
+    run(*arguments)
     return 0
 
 

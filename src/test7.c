@@ -75,17 +75,17 @@ static int t7_rows(const T7Profile *p, LayoutRow *rows)
 }
 
 /* Test 7's pairs, control first: jump → taken, fill → not-taken of each
- * geometry's four rows; returns how many. */
-static int t7_pairs(int n, int *pa, int *pb)
+ * geometry's four rows. */
+static void t7_pairs(int n, LayoutPairs *p)
 {
     int k = 0;
     for (int g = 0; g + T7_KINDS <= n; g += T7_KINDS) {
-        pa[k] = g + LAYOUT_JUMP;
-        pb[k++] = g + LAYOUT_TAKEN;
-        pa[k] = g + LAYOUT_FILL;
-        pb[k++] = g + LAYOUT_NOT_TAKEN;
+        p->a[k] = g + LAYOUT_JUMP;
+        p->b[k++] = g + LAYOUT_TAKEN;
+        p->a[k] = g + LAYOUT_FILL;
+        p->b[k++] = g + LAYOUT_NOT_TAKEN;
     }
-    return k;
+    p->n = k;
 }
 
 /* Instructions of [at, at + len) that cross or end on a `line`-byte
@@ -177,27 +177,24 @@ static void run_test7(FILE *report)
     };
     seed_test(7);   /* no random input; kept for the convention */
     const T7Profile *p = &t7_profiles[profile];
-    LayoutRow *geoms = calloc(T7_MAX_GEOMS, sizeof *geoms);
-    LayoutRow *t = calloc(T7_MAX_ROWS, sizeof *t);
-    int *pairs_of = calloc(2 * (T7_MAX_ROWS / 2 + T7_MAX_GEOMS / 2), sizeof *pairs_of);
-    if (!geoms || !t || !pairs_of) { perror("calloc"); exit(1); }
-    int *ga = pairs_of;
-    int *gb = ga + T7_MAX_GEOMS / 2;
-    int *pa = gb + T7_MAX_GEOMS / 2;
-    int *pb = pa + T7_MAX_ROWS / 2;
+    LayoutRow *geoms = xcalloc(T7_MAX_GEOMS, sizeof *geoms);
+    LayoutRow *t = xcalloc(T7_MAX_ROWS, sizeof *t);
+    int *indices = xcalloc(2 * (T7_MAX_ROWS / 2 + T7_MAX_GEOMS / 2), sizeof *indices);
+    LayoutPairs geom_pairs = { indices, indices + T7_MAX_GEOMS / 2, 0 };
+    LayoutPairs pairs = { indices + T7_MAX_GEOMS, indices + T7_MAX_GEOMS + T7_MAX_ROWS / 2, 0 };
     const int g = t7_rows(p, geoms);
     const int n = layout_replicate(geoms, g, p->replicas, t);
-    const int pairs = layout_replica_pairs(ga, gb, t7_pairs(g, ga, gb), p->replicas, pa, pb);
-    layout_prepare_all(t, n, p->replicas, pa, pb, pairs);
-    int measured = 0;
-    for (int i = 0; i < n; i++) measured += t[i].skip == LAYOUT_MEASURED;
+    t7_pairs(g, &geom_pairs);
+    layout_replica_pairs(&geom_pairs, p->replicas, &pairs);
+    layout_prepare_all(t, n, p->replicas, &pairs);
+    const int measured = layout_count_measured(t, n);
     printf("TEST 7 — Branch Throughput  (%s profile: %d rows, %d layouts × %d replicas, %d measured, %"
            PRIu64 " site executions per row)\n", profile_names[profile], n, g, p->replicas, measured,
            p->budget);
     printf("  %s\n\n", T7_DESC);
-    const LayoutTest lt = { t, n, p->replicas, pa, pb, pairs, t7_params, notes, T5_LEN(notes) };
-    layout_run(report, &lt, &text);
+    const LayoutTest lt = { t, n, p->replicas, &pairs, t7_params, &text, notes, T5_LEN(notes) };
+    layout_run(report, &lt);
     free(geoms);
     free(t);
-    free(pairs_of);
+    free(indices);
 }

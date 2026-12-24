@@ -98,57 +98,91 @@ static int test2_size_ok(size_t len)
     return len >= T2_PERIOD && len % T2_PERIOD == 0;
 }
 
-/* Builds bias b's three orders in bufs[] (periodic, clustered, shuffled),
- * checks that they hold its exact number of ones (and the periodic one its
- * word's period), and measures periodic and clustered each paired with
- * shuffled. */
-static void measure_bias(int b, u8 *const bufs[3], size_t len,
-                         ReportRow rows[T2_ROWS], int *pair_p, int *pair_c)
+/* Test 2's buffers of len elements (periodic, clustered, shuffled), rows,
+ * and each bias's pairs (periodic and clustered, each with shuffled). */
+typedef struct {
+    u8       *bufs[3];
+    size_t    len;
+    ReportRow rows[T2_ROWS];
+    int       pair_p[T2_BIASES];
+    int       pair_c[T2_BIASES];
+} T2Run;
+
+/* Length of bias b's periodic word, which must divide T2_PERIOD. */
+static size_t word_length(int b)
 {
-    u8 *periodic  = bufs[0];
-    u8 *clustered = bufs[1];
-    u8 *shuffled  = bufs[2];
-    const char *word = t2_words[b];
-    const size_t wl = strlen(word);
+    const size_t wl = strlen(t2_words[b]);
     if (!wl || T2_PERIOD % wl) {
-        fprintf(stderr, "Internal error: Test 2 word %s does not divide %d\n", word, T2_PERIOD);
+        fprintf(stderr, "Internal error: Test 2 word %s does not divide %d\n",
+                t2_words[b], T2_PERIOD);
         exit(1);
     }
+    return wl;
+}
+
+/* 1 if all three orders hold want_ones ones and the periodic one has
+ * period wl. */
+static int bias_inputs_ok(const T2Run *t, size_t wl, size_t want_ones)
+{
+    for (int k = 0; k < 3; k++)
+        if (count_ones(t->bufs[k], t->len) != want_ones) return 0;
+    return fundamental_period(t->bufs[0], t->len) == wl;
+}
+
+/* Builds bias b's three orders, checks that they hold its exact number of
+ * ones (and the periodic one its word's period) and records them; returns
+ * the number of ones. */
+static size_t prepare_bias(int b, const T2Run *t)
+{
+    const char *word = t2_words[b];
+    const size_t wl = word_length(b);
     size_t word_ones = 0;
     for (size_t i = 0; i < wl; i++) word_ones += word[i] == '1';
-    const size_t want_ones = len / wl * word_ones;
-    fill_periodic(periodic, len, word);
-    fill_clustered(clustered, len, want_ones);
-    memcpy(shuffled, periodic, len);
+    const size_t want_ones = t->len / wl * word_ones;
+    fill_periodic(t->bufs[0], t->len, word);
+    fill_clustered(t->bufs[1], t->len, want_ones);
+    memcpy(t->bufs[2], t->bufs[0], t->len);
     rng_state = test_seed(2, (unsigned)b + 1, 0);
-    shuffle_u8(shuffled, len);
-    if (fundamental_period(periodic, len) != wl || count_ones(periodic, len) != want_ones ||
-        count_ones(clustered, len) != want_ones || count_ones(shuffled, len) != want_ones) {
+    shuffle_u8(t->bufs[2], t->len);
+    if (!bias_inputs_ok(t, wl, want_ones)) {
         fprintf(stderr, "Internal error: Test 2 input check failed for word %s\n", word);
         exit(1);
     }
-    const int v = 3 * b;
-    log_input(v, periodic, len, 1, want_ones);
-    log_input(v + 1, clustered, len, 1, want_ones);
-    log_input(v + 2, shuffled, len, 1, want_ones);
-    MEASURE_PAIR(rows[v].r, v, count_decisions(periodic, len, reps),
-                 rows[v + 2].r, v + 2, count_decisions(shuffled, len, reps), *pair_p);
-    MEASURE_PAIR(rows[v + 1].r, v + 1, count_decisions(clustered, len, reps),
-                 rows[v + 2].r, v + 2, count_decisions(shuffled, len, reps), *pair_c);
-    const u64 want = (u64)want_ones * reps;
     for (int k = 0; k < 3; k++)
-        check_results(v + k, rows[v + k].label, want);
+        log_cond_input(3 * b + k, t->bufs[k], t->len, want_ones);
+    return want_ones;
+}
+
+/* Prepares bias b's three orders and measures periodic and clustered each
+ * paired with shuffled. */
+static void measure_bias(int b, T2Run *t)
+{
+    const u64 want = (u64)prepare_bias(b, t) * reps;
+    const u8 *periodic  = t->bufs[0];
+    const u8 *clustered = t->bufs[1];
+    const u8 *shuffled  = t->bufs[2];
+    const size_t len = t->len;
+    const int v = 3 * b;
+    ReportRow *rows = &t->rows[v];
+    MEASURE_PAIR(rows[0].r, v, count_decisions(periodic, len, reps),
+                 rows[2].r, v + 2, count_decisions(shuffled, len, reps), t->pair_p[b]);
+    MEASURE_PAIR(rows[1].r, v + 1, count_decisions(clustered, len, reps),
+                 rows[2].r, v + 2, count_decisions(shuffled, len, reps), t->pair_c[b]);
+    for (int k = 0; k < 3; k++)
+        check_results(v + k, rows[k].label, want);
 }
 
 /* A constant-0 or constant-1 control row, measured alone. */
-static void measure_constant(u8 *buf, size_t len, int one, ReportRow rows[T2_ROWS])
+static void measure_constant(int one, T2Run *t)
 {
     const int v = 3 * T2_BIASES + one;
+    const size_t len = t->len;
     const u64 ones = one ? (u64)len : 0;
+    u8 *buf = t->bufs[0];
     memset(buf, one, len);
-    log_input(v, buf, len, 1, ones);
-    MEASURE(rows[v].r, v, count_decisions(buf, len, reps));
-    check_results(v, rows[v].label, ones * reps);
+    log_cond_input(v, buf, len, ones);
+    MEASURE(t->rows[v].r, v, count_decisions(buf, len, reps));
+    check_results(v, t->rows[v].label, ones * reps);
 }
 
 static void run_test2(FILE *report)
@@ -163,26 +197,23 @@ static void run_test2(FILE *report)
                   "Test 2 needs --size to be a multiple of 16 (whole periods of every bias pattern).");
         return;
     }
-    u8 *bufs[3] = { malloc(len), malloc(len), malloc(len) };
-    if (!bufs[0] || !bufs[1] || !bufs[2]) { perror("malloc"); exit(1); }
-
-    ReportRow rows[T2_ROWS];
-    init_rows(rows, t2_labels, T2_ROWS);
-    int pair_p[T2_BIASES];
-    int pair_c[T2_BIASES];
-    for (int b = 0; b < T2_BIASES; b++)
-        measure_bias(b, bufs, len, rows, &pair_p[b], &pair_c[b]);
-    measure_constant(bufs[0], len, 0, rows);
-    measure_constant(bufs[0], len, 1, rows);
-    for (int i = 0; i < 3; i++) free(bufs[i]);
+    T2Run t;
+    t.len = len;
+    for (int i = 0; i < 3; i++) t.bufs[i] = xmalloc(len);
+    init_rows(t.rows, t2_labels, T2_ROWS);
+    for (int b = 0; b < T2_BIASES; b++) measure_bias(b, &t);
+    measure_constant(0, &t);
+    measure_constant(1, &t);
+    for (int i = 0; i < 3; i++) free(t.bufs[i]);
 
     const Work work = { (u64)len * reps, "elem" };
-    emit_rows(report, T2_TITLE, T2_DESC, rows, T2_ROWS, &work);
+    const RowTable table = { T2_TITLE, T2_DESC, t.rows, T2_ROWS, &work };
+    emit_rows(report, &table);
     printf("\n");
     for (int b = 0; b < T2_BIASES; b++) {
-        emit_pair_ratio(report, t2_prefix_periodic[b], t2_ratio_periodic[b], pair_p[b], "");
-        emit_pair_ratio(report, t2_prefix_clustered[b], t2_ratio_clustered[b], pair_c[b], "");
+        emit_pair_ratio(report, t2_prefix_periodic[b], t2_ratio_periodic[b], t.pair_p[b]);
+        emit_pair_ratio(report, t2_prefix_clustered[b], t2_ratio_clustered[b], t.pair_c[b]);
     }
-    print_pair_cost(report, pair_p[2]);   /* 1/2: shuffled vs periodic */
+    print_pair_cost(report, t.pair_p[2]);   /* 1/2: shuffled vs periodic */
     printf("\n");
 }

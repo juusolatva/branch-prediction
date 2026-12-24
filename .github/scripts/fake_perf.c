@@ -83,6 +83,15 @@ static const FakeEvent *find_event(uint64_t config)
     return NULL;
 }
 
+/* 1 if the word of `len` characters at p is a whole item of the
+ * comma-separated list. */
+static int whole_item(const char *list, const char *p, size_t len)
+{
+    const int starts = p == list || p[-1] == ',';
+    const int ends = p[len] == ',' || p[len] == '\0';
+    return starts && ends;
+}
+
 static int event_allowed(uint64_t config)
 {
     const FakeEvent *ev = find_event(config);
@@ -91,15 +100,21 @@ static int event_allowed(uint64_t config)
     if (!list) return 1;
     size_t len = strlen(ev->name);
     for (const char *p = list; (p = strstr(p, ev->name)) != NULL; p += len)
-        if ((p == list || p[-1] == ',') && (p[len] == ',' || p[len] == '\0'))
-            return 1;
+        if (whole_item(list, p, len)) return 1;
     return 0;
+}
+
+/* 1 if the event exists here and joins the one group there is. */
+static int can_open(const struct perf_event_attr *attr, int group_fd)
+{
+    if (attr->type != PERF_TYPE_HARDWARE) return 0;
+    if (n_fake == MAX_FAKE || group_fd != leader) return 0;
+    return event_allowed(attr->config);
 }
 
 static long fake_perf_event_open(const struct perf_event_attr *attr, int group_fd)
 {
-    if (attr->type != PERF_TYPE_HARDWARE || !event_allowed(attr->config) ||
-        n_fake == MAX_FAKE || group_fd != leader) {
+    if (!can_open(attr, group_fd)) {
         errno = ENOENT;
         return -1;
     }
@@ -156,59 +171,82 @@ long syscall(long number, ...)
     return ret;
 }
 
+static void group_reset(void)
+{
+    elapsed_ns = 0;
+    trial_running_ns = 0;
+    if (enabled_at) enabled_at = mono_ns();
+}
+
+static void group_enable(void)
+{
+    if (!enabled_at) enabled_at = mono_ns();
+}
+
+/* Ends a trial: the first never ran, the second ran half the time. */
+static void group_disable(void)
+{
+    if (!enabled_at) return;
+    elapsed_ns += mono_ns() - enabled_at;
+    enabled_at = 0;
+    reads++;
+    trial_running_ns = elapsed_ns;
+    if (reads == 1) trial_running_ns = 0;
+    if (reads == 2) trial_running_ns = elapsed_ns / 2;
+    total_enabled_ns += elapsed_ns;
+    total_running_ns += trial_running_ns;
+    sample_pending = 1;
+}
+
+static int is_group(int fd)
+{
+    return fd >= 0 && fd == leader;
+}
+
+static int group_ioctl(unsigned long request)
+{
+    if (request == PERF_EVENT_IOC_RESET) group_reset();
+    else if (request == PERF_EVENT_IOC_ENABLE) group_enable();
+    else if (request == PERF_EVENT_IOC_DISABLE) group_disable();
+    return 0;
+}
+
 int ioctl(int fd, unsigned long request, ...)
 {
     va_list ap;
     va_start(ap, request);
     void *arg = va_arg(ap, void *);
     va_end(ap);
-
-    if (fd >= 0 && fd == leader) {
-        if (request == PERF_EVENT_IOC_RESET) {
-            elapsed_ns = 0;
-            trial_running_ns = 0;
-            if (enabled_at) enabled_at = mono_ns();
-        } else if (request == PERF_EVENT_IOC_ENABLE) {
-            if (!enabled_at) enabled_at = mono_ns();
-        } else if (request == PERF_EVENT_IOC_DISABLE) {
-            if (enabled_at) {
-                elapsed_ns += mono_ns() - enabled_at;
-                reads++;
-                trial_running_ns = reads == 1 ? 0 : reads == 2 ? elapsed_ns / 2 : elapsed_ns;
-                total_enabled_ns += elapsed_ns;
-                total_running_ns += trial_running_ns;
-                sample_pending = 1;
-            }
-            enabled_at = 0;
-        }
-        return 0;
-    }
+    if (is_group(fd)) return group_ioctl(request);
 
     static int (*real)(int, unsigned long, ...);
     if (!real) real = (int (*)(int, unsigned long, ...))dlsym(RTLD_NEXT, "ioctl");
     return real(fd, request, arg);
 }
 
+/* nr, time_enabled, time_running, then one value per member; the third
+ * trial's read is one value short. */
+static ssize_t group_read(void *buf, size_t count)
+{
+    uint64_t v[3 + MAX_FAKE];
+    size_t want = (size_t)(3 + n_fake) * sizeof(uint64_t);
+    v[0] = (uint64_t)n_fake;
+    v[1] = total_enabled_ns;
+    v[2] = total_running_ns;
+    for (int i = 0; i < n_fake; i++) {
+        const FakeEvent *ev = find_event(config_of[i]);
+        v[3 + i] = ev ? (trial_running_ns * ev->mul) / ev->div : 0;
+    }
+    if (sample_pending && reads == 3) want -= sizeof(uint64_t);
+    sample_pending = 0;
+    if (want > count) want = count;
+    memcpy(buf, v, want);
+    return (ssize_t)want;
+}
+
 ssize_t read(int fd, void *buf, size_t count)
 {
-    if (fd >= 0 && fd == leader) {
-        /* nr, time_enabled, time_running, then one value per member */
-        uint64_t v[3 + MAX_FAKE];
-        size_t want = (size_t)(3 + n_fake) * sizeof(uint64_t);
-        v[0] = (uint64_t)n_fake;
-        v[1] = total_enabled_ns;
-        v[2] = total_running_ns;
-        for (int i = 0; i < n_fake; i++) {
-            uint64_t ran = trial_running_ns;
-            const FakeEvent *ev = find_event(config_of[i]);
-            v[3 + i] = ev ? (ran * ev->mul) / ev->div : 0;
-        }
-        if (sample_pending && reads == 3) want -= sizeof(uint64_t);
-        sample_pending = 0;
-        if (want > count) want = count;
-        memcpy(buf, v, want);
-        return (ssize_t)want;
-    }
+    if (is_group(fd)) return group_read(buf, count);
 
     static ssize_t (*real)(int, void *, size_t);
     if (!real) real = (ssize_t (*)(int, void *, size_t))dlsym(RTLD_NEXT, "read");
@@ -236,23 +274,29 @@ static char khz_bad[]  = "n/a\n";
 static char governor[] = "performance\n";
 static char siblings[] = "0,4\n";
 
-FILE *fopen(const char *path, const char *mode)
+/* The fake contents of a CPU's sysfs file, or NULL. */
+static char *cpu_file(long cpu, const char *name)
+{
+    if (strcmp(name, "cpufreq/scaling_governor") == 0) return governor;
+    if (strcmp(name, "topology/thread_siblings_list") == 0) return siblings;
+    if (strcmp(name, "cpufreq/cpuinfo_max_freq") != 0) return NULL;
+    if (cpu == 1) return khz_high;
+    return cpu == 2 ? khz_bad : khz_low;
+}
+
+static char *fake_file(const char *path)
 {
     long cpu;
-    char tail[32];
-    if (strcmp(path, "/proc/cpuinfo") == 0)
-        return fmemopen(cpuinfo, strlen(cpuinfo), "r");
-    if (sscanf(path, "/sys/devices/system/cpu/cpu%ld/cpufreq/%31s", &cpu, tail) == 2 &&
-        strcmp(tail, "cpuinfo_max_freq") == 0) {
-        char *s = cpu == 1 ? khz_high : cpu == 2 ? khz_bad : khz_low;
-        return fmemopen(s, strlen(s), "r");
-    }
-    if (sscanf(path, "/sys/devices/system/cpu/cpu%ld/cpufreq/%31s", &cpu, tail) == 2 &&
-        strcmp(tail, "scaling_governor") == 0)
-        return fmemopen(governor, strlen(governor), "r");
-    if (sscanf(path, "/sys/devices/system/cpu/cpu%ld/topology/%31s", &cpu, tail) == 2 &&
-        strcmp(tail, "thread_siblings_list") == 0)
-        return fmemopen(siblings, strlen(siblings), "r");
+    char name[48];
+    if (strcmp(path, "/proc/cpuinfo") == 0) return cpuinfo;
+    if (sscanf(path, "/sys/devices/system/cpu/cpu%ld/%47s", &cpu, name) != 2) return NULL;
+    return cpu_file(cpu, name);
+}
+
+FILE *fopen(const char *path, const char *mode)
+{
+    char *contents = fake_file(path);
+    if (contents) return fmemopen(contents, strlen(contents), "r");
 
     static FILE *(*real)(const char *, const char *);
     if (!real) real = (FILE *(*)(const char *, const char *))dlsym(RTLD_NEXT, "fopen");

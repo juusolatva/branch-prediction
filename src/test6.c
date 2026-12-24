@@ -120,7 +120,28 @@ static const unsigned t6_counts_standard[] = {
 };
 static const unsigned t6_counts_research_tail[] = { 192, 256, 384, 512 };
 #define T6_RESEARCH_DENSE 160
-#define T6_N_STANDARD ((int)(sizeof t6_counts_standard / sizeof t6_counts_standard[0]))
+
+/* A profile's rows in measurement order: every count 1–dense, then each
+ * list of counts, with body shape 1 or 2. */
+typedef struct {
+    const unsigned *counts;
+    int             n;
+    int             body;
+} T6List;
+
+typedef struct {
+    unsigned dense;
+    T6List   lists[2];
+} T6Grid;
+
+#define T6_LIST(a, body) { a, T5_LEN(a), body }
+#define T6_NO_LIST       { NULL, 0, 1 }
+static const T6Grid t6_grids[] = {
+    { 0, { T6_LIST(t6_counts_quick, 1), T6_NO_LIST } },
+    { 0, { T6_LIST(t6_counts_standard, 1), T6_NO_LIST } },
+    { T6_RESEARCH_DENSE, { T6_LIST(t6_counts_research_tail, 1), T6_LIST(t6_counts_standard, 2) } },
+};
+CHECK_LEN(t6_grids_len_check, t6_grids, PROFILE_RESEARCH + 1);
 
 /* One Test 6 row: trip count, body shape (1 or 2) and loops run. */
 typedef struct {
@@ -143,25 +164,20 @@ static int t6_add(T6Row *rows, int n, unsigned c, int body)
     return n + 1;
 }
 
+static int t6_add_list(T6Row *rows, int n, const T6List *list)
+{
+    for (int i = 0; i < list->n; i++) n = t6_add(rows, n, list->counts[i], list->body);
+    return n;
+}
+
 /* The profile's rows in measurement order; returns how many. */
 static int t6_rows(T6Row rows[T6_MAX_ROWS])
 {
+    const T6Grid *g = &t6_grids[profile];
     int n = 0;
-    if (profile == PROFILE_QUICK) {
-        for (size_t i = 0; i < sizeof t6_counts_quick / sizeof t6_counts_quick[0]; i++)
-            n = t6_add(rows, n, t6_counts_quick[i], 1);
-    } else if (profile == PROFILE_STANDARD) {
-        for (int i = 0; i < T6_N_STANDARD; i++)
-            n = t6_add(rows, n, t6_counts_standard[i], 1);
-    } else {
-        for (unsigned c = 1; c <= T6_RESEARCH_DENSE; c++)
-            n = t6_add(rows, n, c, 1);
-        for (size_t i = 0; i < sizeof t6_counts_research_tail / sizeof t6_counts_research_tail[0]; i++)
-            n = t6_add(rows, n, t6_counts_research_tail[i], 1);
-        for (int i = 0; i < T6_N_STANDARD; i++)
-            n = t6_add(rows, n, t6_counts_standard[i], 2);
-    }
-    return n;
+    for (unsigned c = 1; c <= g->dense; c++) n = t6_add(rows, n, c, 1);
+    n = t6_add_list(rows, n, &g->lists[0]);
+    return t6_add_list(rows, n, &g->lists[1]);
 }
 
 /* What a row's kernel returns, computed without the kernel. */
@@ -190,13 +206,17 @@ static void measure_loop(int v, const T6Row *t, ReportRow *row, Work *work)
     check_results(v, "Test 6 loop", t6_reference(t));
 }
 
-/* A curve cell: value / per with three decimals, or "–" without the counter. */
-static void curve_cell(char *buf, size_t n, const Result *r, int ctr, u64 per)
+/* A curve cell: a count per item with three decimals, or "–" without it. */
+typedef struct {
+    char text[32];
+} CurveCell;
+
+static CurveCell curve_cell(const Result *r, int ctr, u64 per)
 {
+    CurveCell c = { "–" };
     if (result_has(r, ctr) && per)
-        snprintf(buf, n, "%.3f", (double)r->counts[ctr] / (double)per);
-    else
-        snprintf(buf, n, "–");
+        snprintf(c.text, sizeof c.text, "%.3f", (double)r->counts[ctr] / (double)per);
+    return c;
 }
 
 /* The loop-exit curve: per row, cycles per inner iteration and misses per
@@ -210,22 +230,21 @@ static void emit_loop_curve(FILE *report, const ReportRow *rows, const T6Row *t,
                         "| Variant | C | Iterations | Loops | Cycles/iter | Misses/loop |\n"
                         "|---|---:|---:|---:|---:|---:|\n");
     for (int i = 0; i < n; i++) {
-        char cyc[32];
-        char mis[32];
         const u64 iters = (u64)t[i].c * t[i].loops;
-        curve_cell(cyc, sizeof cyc, &rows[i].r, CTR_CYCLES, iters);
-        curve_cell(mis, sizeof mis, &rows[i].r, CTR_MISSES, t[i].loops);
+        const CurveCell cyc = curve_cell(&rows[i].r, CTR_CYCLES, iters);
+        const CurveCell mis = curve_cell(&rows[i].r, CTR_MISSES, t[i].loops);
         printf("  %-14s %4u %12" PRIu64 " %10" PRIu64 " %12s %12s\n",
-               rows[i].label, t[i].c, iters, t[i].loops, cyc, mis);
+               rows[i].label, t[i].c, iters, t[i].loops, cyc.text, mis.text);
         if (report) {
             fputs("| ", report);
             fputs_collapsed(report, rows[i].label);
             fprintf(report, " | %u | %" PRIu64 " | %" PRIu64 " | %s | %s |\n",
-                    t[i].c, iters, t[i].loops, cyc, mis);
+                    t[i].c, iters, t[i].loops, cyc.text, mis.text);
         }
     }
-    printf("\n  → %s\n", T6_CONSTRUCTION);
-    if (report) fprintf(report, "\n_%s_\n\n", T6_CONSTRUCTION);
+    printf("\n");
+    if (report) fprintf(report, "\n");
+    emit_note(report, T6_CONSTRUCTION);
 }
 
 /* Row labels; static because the variant table keeps pointers to them. */
@@ -241,9 +260,8 @@ static void run_test6(FILE *report)
     printf("  %s\n\n", T6_DESC);
 
     /* calloc: GCC 13 cannot see that the loop below sets every row. */
-    ReportRow *rows = calloc((size_t)n, sizeof *rows);
-    Work *works = calloc((size_t)n, sizeof *works);
-    if (!rows || !works) { perror("calloc"); exit(1); }
+    ReportRow *rows = xcalloc((size_t)n, sizeof *rows);
+    Work *works = xcalloc((size_t)n, sizeof *works);
     const Result none = {0};
     for (int i = 0; i < n; i++) {
         snprintf(t6_labels[i], sizeof t6_labels[i],
@@ -252,7 +270,8 @@ static void run_test6(FILE *report)
         rows[i].r     = none;
         measure_loop(i, &t[i], &rows[i], &works[i]);
     }
-    emit_rows(report, T6_TITLE, T6_DESC, rows, n, &works[0]);
+    const RowTable table = { T6_TITLE, T6_DESC, rows, n, &works[0] };
+    emit_rows(report, &table);
     emit_loop_curve(report, rows, t, n);
     free(rows);
     free(works);

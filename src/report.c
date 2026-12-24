@@ -11,6 +11,12 @@
  * terminal transcript.
  * ───────────────────────────────────────────────────────────────────────── */
 #ifdef __linux__
+static int is_model_line(const char *line)
+{
+    return strncmp(line, "model name", 10) == 0 || strncmp(line, "Model", 5) == 0 ||
+           strncmp(line, "Hardware", 8) == 0;
+}
+
 /* If `line` is a /proc/cpuinfo CPU-model entry with a non-empty value, copy
  * the value (minus its trailing newline) into buf and return 1; otherwise
  * leave buf untouched and return 0.
@@ -18,19 +24,13 @@
  * "Hardware" on some older ARM kernels if "Model" is absent) */
 static int cpuinfo_model_value(const char *line, char *buf, size_t bufsz)
 {
-    if (strncmp(line, "model name", 10) != 0 &&
-        strncmp(line, "Model", 5) != 0 &&
-        strncmp(line, "Hardware", 8) != 0)
-        return 0;
-    const char *value = strchr(line, ':');
-    if (!value) return 0;
-    value++;
-    while (*value == ' ' || *value == '\t') value++;
-    size_t len = strlen(value);
-    while (len && (value[len-1] == '\n' || value[len-1] == '\r'))
-        len--;
+    if (!is_model_line(line)) return 0;
+    const char *colon = strchr(line, ':');
+    if (!colon) return 0;
+    const char *value = colon + 1 + strspn(colon + 1, " \t");
+    const int len = (int)strcspn(value, "\r\n");
     if (!len) return 0;
-    snprintf(buf, bufsz, "%.*s", (int)len, value);
+    snprintf(buf, bufsz, "%.*s", len, value);
     return 1;
 }
 #endif
@@ -145,6 +145,16 @@ typedef struct {
     const Work *work;      /* this row's work, or NULL for the test's Work */
 } ReportRow;
 
+/* A test's result table: its heading and description (or NULL), its n rows,
+ * and the Work of every row without one of its own. */
+typedef struct {
+    const char      *title;
+    const char      *desc;
+    const ReportRow *rows;
+    int              n;
+    const Work      *work;
+} RowTable;
+
 /* The Work that applies to one row: its own, else the test's. */
 static const Work *row_work(const ReportRow *row, const Work *w)
 {
@@ -166,71 +176,83 @@ static void fputs_collapsed(FILE *f, const char *s)
     }
 }
 
-/* Emits one Markdown table (variant × time/counters/miss rates) for a
- * test, given its already-computed Result rows. */
-static void report_table(FILE *f, const char *title, const char *desc,
-                         const ReportRow *rows, int n, const Work *w)
+/* Percentage of a result's branches that missed (see miss_rate_valid()). */
+static double miss_percent(const Result *r)
 {
-    if (!f) return;
-    fprintf(f, "### %s\n\n", title);
-    if (desc) fprintf(f, "%s\n\n", desc);
+    return 100.0 * (double)r->counts[CTR_MISSES] / (double)r->counts[CTR_BRANCHES];
+}
+
+/* Column headers and alignments of a Markdown result table. */
+static void report_table_header(FILE *f, const char *unit)
+{
     fprintf(f, "| Variant | Time (ms) |");
     if (trials > 1) fprintf(f, " Range (ms) |");
     for (int k = 0; k < CTR_COUNT; k++)
         fprintf(f, " %s |", counter_descs[counter_display_order[k]].md_header);
-    fprintf(f, " Miss %% | Misses/%s |\n", w->unit);
+    fprintf(f, " Miss %% | Misses/%s |\n", unit);
     fprintf(f, "|---|---:|");
     if (trials > 1) fprintf(f, "---:|");
     for (int k = 0; k < CTR_COUNT; k++)
         fprintf(f, "---:|");
     fprintf(f, "---:|---:|\n");
-    for (int i = 0; i < n; i++) {
-        const Result *r = &rows[i].r;
-        const u64 branches = r->counts[CTR_BRANCHES];
-        const u64 misses   = r->counts[CTR_MISSES];
-        fprintf(f, "| ");
-        fputs_collapsed(f, rows[i].label);
-        fprintf(f, " | %.1f |", r->time_ms);
-        if (trials > 1)
-            fprintf(f, " %.1f–%.1f |", r->time_min_ms, r->time_max_ms);
-        for (int k = 0; k < CTR_COUNT; k++) {
-            int c = counter_display_order[k];
-            if (result_has(r, c))
-                fprintf(f, " %" PRIu64 " |", r->counts[c]);
-            else
-                fprintf(f, " – |");
-        }
-        if (miss_rate_valid(r))
-            fprintf(f, " %.1f%% |", 100.0 * (double)misses / (double)branches);
-        else
-            fprintf(f, " – |");
-        if (result_has(r, CTR_MISSES))
-            fprintf(f, " %.3f |\n", misses_per_item(r, row_work(&rows[i], w)));
-        else
-            fprintf(f, " – |\n");
-    }
+}
+
+/* One count's cell, "–" when the trial did not read that counter. */
+static void report_count(FILE *f, const Result *r, int ctr)
+{
+    if (result_has(r, ctr)) fprintf(f, " %" PRIu64 " |", r->counts[ctr]);
+    else                    fprintf(f, " – |");
+}
+
+static void report_table_row(FILE *f, const ReportRow *row, const Work *w)
+{
+    const Result *r = &row->r;
+    fprintf(f, "| ");
+    fputs_collapsed(f, row->label);
+    fprintf(f, " | %.1f |", r->time_ms);
+    if (trials > 1)
+        fprintf(f, " %.1f–%.1f |", r->time_min_ms, r->time_max_ms);
+    for (int k = 0; k < CTR_COUNT; k++)
+        report_count(f, r, counter_display_order[k]);
+    if (miss_rate_valid(r)) fprintf(f, " %.1f%% |", miss_percent(r));
+    else                    fprintf(f, " – |");
+    if (result_has(r, CTR_MISSES)) fprintf(f, " %.3f |\n", misses_per_item(r, w));
+    else                           fprintf(f, " – |\n");
+}
+
+/* Emits one Markdown table (variant × time/counters/miss rates) for a
+ * test, given its already-computed Result rows. */
+static void report_table(FILE *f, const RowTable *t)
+{
+    if (!f) return;
+    fprintf(f, "### %s\n\n", t->title);
+    if (t->desc) fprintf(f, "%s\n\n", t->desc);
+    report_table_header(f, t->work->unit);
+    for (int i = 0; i < t->n; i++)
+        report_table_row(f, &t->rows[i], row_work(&t->rows[i], t->work));
     fprintf(f, "\n");
 }
 
-/* Console counterpart of report_table(): one aligned result row. */
+/* " (<miss rate>, <misses per item>)" after a console row's miss count. */
+static void print_miss_rates(const Result *r, const Work *w)
+{
+    printf("  (");
+    if (miss_rate_valid(r)) printf("%.1f%%, ", miss_percent(r));
+    printf("%.3f/%s)", misses_per_item(r, w), w->unit);
+}
+
+/* Console counterpart of report_table_row(): one aligned result row. */
 static void print_row(const char *label, const Result *r, const Work *w)
 {
-    const u64 branches = r->counts[CTR_BRANCHES];
-    const u64 misses   = r->counts[CTR_MISSES];
     printf("  %-38s  %7.1f ms", label, r->time_ms);
     if (trials > 1)
         printf(" (%7.1f–%7.1f)", r->time_min_ms, r->time_max_ms);
     for (int k = 0; k < CTR_COUNT; k++) {
-        int c = counter_display_order[k];
+        const int c = counter_display_order[k];
         if (!result_has(r, c)) continue;
         const CounterDesc *d = &counter_descs[c];
         printf("  %s %*" PRIu64, d->console_label, d->console_width, r->counts[c]);
-        if (c == CTR_MISSES) {
-            printf("  (");
-            if (miss_rate_valid(r))
-                printf("%.1f%%, ", 100.0 * (double)misses / (double)branches);
-            printf("%.3f/%s)", misses_per_item(r, w), w->unit);
-        }
+        if (c == CTR_MISSES) print_miss_rates(r, w);
     }
     if (perf_available() && r->perf_status != PERF_OK)
         printf("  (hardware counts unavailable)");
@@ -252,9 +274,10 @@ static void print_pair_cost(FILE *report, int pair)
                  "inconclusive (Δcycles %+.0f, Δmisses %+.0f over %d valid pair(s))",
                  s.delta[CTR_CYCLES], s.delta[CTR_MISSES], s.valid);
     } else {
-        int n = snprintf(text, sizeof text, "%.1f cycles", cost);
-        if (s.valid < s.pairs && n > 0 && (size_t)n < sizeof text)
-            snprintf(text + n, sizeof text - (size_t)n, " (%d of %d pairs)", s.valid, s.pairs);
+        char partial[48] = "";
+        if (s.valid < s.pairs)
+            snprintf(partial, sizeof partial, " (%d of %d pairs)", s.valid, s.pairs);
+        snprintf(text, sizeof text, "%.1f cycles%s", cost, partial);
     }
     pair_info[pair].cost_shown = 1;
     printf("  → Effective extra cycles per additional miss: %s\n", text);
@@ -263,34 +286,35 @@ static void print_pair_cost(FILE *report, int pair)
 }
 
 /* Emits all console rows and the Markdown table for a test. */
-static void emit_rows(FILE *report, const char *title, const char *desc,
-                      const ReportRow *rows, int n, const Work *w)
+static void emit_rows(FILE *report, const RowTable *t)
 {
-    for (int i = 0; i < n; i++) {
-        print_row(rows[i].label, &rows[i].r, row_work(&rows[i], w));
-        log_variant(i, rows[i].label, row_work(&rows[i], w));
+    for (int i = 0; i < t->n; i++) {
+        const ReportRow *row = &t->rows[i];
+        const Work *w = row_work(row, t->work);
+        print_row(row->label, &row->r, w);
+        log_variant(i, row->label, w);
     }
-    report_table(report, title, desc, rows, n, w);
+    report_table(report, t);
 }
 
-/* Emits a ratio summary line to both console and the Markdown report. */
-static void emit_ratio(FILE *report, const char *console_prefix,
-                       const char *md_label, double num_ms, double denom_ms,
-                       const char *suffix)
-{
-    double ratio = num_ms / denom_ms;
-    printf("%s%.2f×%s\n", console_prefix, ratio, suffix);
-    if (report)
-        fprintf(report, "**%s:** %.2f×%s\n\n", md_label, ratio, suffix);
-}
-
-/* emit_ratio() for a pair: its summed b time over its summed a time. */
+/* Emits a pair's time ratio, its summed b time over its summed a time, to
+ * both console and the Markdown report. */
 static void emit_pair_ratio(FILE *report, const char *console_prefix,
-                            const char *md_label, int pair, const char *suffix)
+                            const char *md_label, int pair)
 {
     const PairStats s = pair_stats(pair);
+    const double ratio = s.ms_b / s.ms_a;
     pair_info[pair].ratio_label = md_label;
-    emit_ratio(report, console_prefix, md_label, s.ms_b, s.ms_a, suffix);
+    printf("%s%.2f×\n", console_prefix, ratio);
+    if (report) fprintf(report, "**%s:** %.2f×\n\n", md_label, ratio);
+}
+
+/* A one-line note under a test's results: "→ note" on the console, italic
+ * in the report. */
+static void emit_note(FILE *report, const char *note)
+{
+    printf("  → %s\n", note);
+    if (report) fprintf(report, "_%s_\n\n", note);
 }
 
 /* For a test that cannot run at this --size/--reps: says why, on the
@@ -314,11 +338,10 @@ static void list_append(char *buf, size_t bufsz, size_t *len, const char *item)
 
 /* Standard 2-row emission (predictable vs unpredictable): console rows,
  * Markdown table, slowdown ratio, and effective cost per additional miss. */
-static void emit_pair_summary(FILE *report, const char *title, const char *desc,
-                              const ReportRow rows[2], const Work *w, int pair)
+static void emit_pair_summary(FILE *report, const RowTable *t, int pair)
 {
-    emit_rows(report, title, desc, rows, 2, w);
-    emit_pair_ratio(report, "  → Slowdown:  ", "Slowdown", pair, "");
+    emit_rows(report, t);
+    emit_pair_ratio(report, "  → Slowdown:  ", "Slowdown", pair);
     print_pair_cost(report, pair);
     printf("\n");
 }

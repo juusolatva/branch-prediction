@@ -90,6 +90,7 @@ typedef struct {
     u64      ones;           /* ones per pass, all sites */
     unsigned distinct;       /* distinct streams among the n sites */
     unsigned short_period;   /* sites whose fundamental period is below l */
+    unsigned checked;        /* sites that passed validation */
     unsigned site_ones[T5_MAX_SITES];
     unsigned site_period[T5_MAX_SITES];
 } T5Stats;
@@ -125,6 +126,36 @@ static void t5_balanced(const T5Cell *c, unsigned s, u8 *out)
     rng_state = saved;
 }
 
+/* 0, 1, 0, 1, ... */
+static void t5_alternate(const T5Cell *c, u8 *out)
+{
+    for (unsigned j = 0; j < c->l; j++) out[j] = (u8)(j & 1u);
+}
+
+/* Site s's stream: one period of the cell's family.  An unsupported de
+ * Bruijn period gives zeros, which t5_validate() rejects. */
+static void t5_stream(const T5Cell *c, unsigned s, u8 *out)
+{
+    memset(out, 0, c->l);
+    switch (c->family) {
+    case T5_RANDOM_WORDS: t5_random_word(c, s, out); break;
+    case T5_BALANCED_REF: t5_balanced(c, s, out); break;
+    case T5_DEBRUIJN:
+        if (!debruijn_prefer_one(log2_exact(c->l), out)) memset(out, 0, c->l);
+        break;
+    case T5_ALTERNATING: t5_alternate(c, out); break;
+    default: break;   /* constant 0 */
+    }
+}
+
+/* Repeats every site's stream over the cell's blocks, block-major. */
+static void t5_tile(const T5Cell *c, const u8 *streams, u8 *data)
+{
+    for (size_t b = 0; b < c->blocks; b++)
+        for (unsigned s = 0; s < c->n; s++)
+            data[b * c->n + s] = streams[(size_t)s * c->l + b % c->l];
+}
+
 /* Writes each site's stream into streams[s * l ...] and tiles them into
  * data (blocks * n bytes).  blocks must be a multiple of l. */
 static void t5_fill(const T5Cell *c, u8 *data, u8 *streams)
@@ -134,43 +165,32 @@ static void t5_fill(const T5Cell *c, u8 *data, u8 *streams)
                 c->n, c->l, c->blocks);
         exit(1);
     }
-    for (unsigned s = 0; s < c->n; s++) {
-        u8 *st = streams + (size_t)s * c->l;
-        switch (c->family) {
-        case T5_RANDOM_WORDS: t5_random_word(c, s, st); break;
-        case T5_BALANCED_REF: t5_balanced(c, s, st); break;
-        case T5_DEBRUIJN:
-            if (!debruijn_prefer_one(log2_exact(c->l), st)) memset(st, 0, c->l);
-            break;   /* an invalid sequence fails t5_validate() */
-        case T5_ALTERNATING:
-            for (unsigned j = 0; j < c->l; j++) st[j] = (u8)(j & 1u);
-            break;
-        default:
-            memset(st, 0, c->l);
-            break;
-        }
-    }
-    for (size_t b = 0; b < c->blocks; b++)
-        for (unsigned s = 0; s < c->n; s++)
-            data[b * c->n + s] = streams[(size_t)s * c->l + b % c->l];
+    for (unsigned s = 0; s < c->n; s++) t5_stream(c, s, streams + (size_t)s * c->l);
+    t5_tile(c, streams, data);
+}
+
+static int t5_debruijn_ok(const u8 *st, unsigned l)
+{
+    const unsigned k = log2_exact(l);
+    if (k < DB_MIN_ORDER || k > DB_MAX_ORDER) return 0;
+    return (1u << k) == l && debruijn_valid(st, k);
+}
+
+static int t5_alternating_ok(const u8 *st, unsigned l)
+{
+    for (unsigned j = 0; j < l; j++)
+        if (st[j] != (u8)(j & 1u)) return 0;
+    return 1;
 }
 
 /* 1 if stream st (l bytes) is what its family promises. */
 static int t5_family_ok(const T5Cell *c, const u8 *st)
 {
-    const size_t ones = count_ones(st, c->l);
     switch (c->family) {
-    case T5_DEBRUIJN: {
-        const unsigned k = log2_exact(c->l);
-        return k >= DB_MIN_ORDER && k <= DB_MAX_ORDER && (1u << k) == c->l &&
-               debruijn_valid(st, k);
-    }
-    case T5_BALANCED_REF: return ones == c->l / 2;
-    case T5_CONSTANT0:    return ones == 0;
-    case T5_ALTERNATING:
-        for (unsigned j = 0; j < c->l; j++)
-            if (st[j] != (u8)(j & 1u)) return 0;
-        return 1;
+    case T5_DEBRUIJN:     return t5_debruijn_ok(st, c->l);
+    case T5_BALANCED_REF: return count_ones(st, c->l) == c->l / 2;
+    case T5_CONSTANT0:    return count_ones(st, c->l) == 0;
+    case T5_ALTERNATING:  return t5_alternating_ok(st, c->l);
     default:              return 1;
     }
 }
@@ -199,31 +219,42 @@ static int t5_seen_before(const u8 *streams, unsigned s, unsigned l)
     return 0;
 }
 
+/* 1 if the cell has 1..T5_MAX_SITES sites and at least one whole period. */
+static int t5_shape_ok(const T5Cell *c)
+{
+    if (c->n == 0 || c->n > T5_MAX_SITES) return 0;
+    if (c->l == 0 || c->blocks < c->l) return 0;
+    return c->blocks % c->l == 0;
+}
+
+/* Rebuilds the next site's stream into its place in streams, checks it,
+ * and adds it to the statistics; 0 on a mismatch. */
+static int t5_check_site(const T5Cell *c, const u8 *data, u8 *streams, T5Stats *st)
+{
+    const unsigned l = c->l;
+    const unsigned s = st->checked;
+    u8 *stream = streams + (size_t)s * l;
+    if (l == 0) return 0;   /* t5_shape_ok() checks too; the analyzer needs it here */
+    if (!t5_site_stream(c, data, s, stream) || !t5_family_ok(c, stream)) return 0;
+    st->site_ones[s] = (unsigned)count_ones(stream, l);
+    st->site_period[s] = (unsigned)fundamental_period(stream, l);
+    st->ones += (u64)st->site_ones[s] * (c->blocks / l);
+    st->short_period += st->site_period[s] < l;
+    st->distinct += !t5_seen_before(streams, s, l);
+    st->checked++;
+    return 1;
+}
+
 /* Rebuilds every site's stream from data alone (the first l blocks), checks
  * that each byte is 0 or 1, that each site repeats with period l over all
  * blocks and that each stream fits its family, and counts the statistics.
  * Returns 0 on any mismatch. */
 static int t5_validate(const T5Cell *c, const u8 *data, T5Stats *st)
 {
-    const unsigned n = c->n;
-    const unsigned l = c->l;
     memset(st, 0, sizeof *st);
-    if (n == 0 || n > T5_MAX_SITES || l == 0 || c->blocks < l || c->blocks % l != 0) return 0;   /* at least one period */
-    u8 *streams = calloc((size_t)n * l, 1);
-    if (!streams) { perror("calloc"); exit(1); }
-    int ok = 1;
-    for (unsigned s = 0; s < n; s++) {
-        u8 *ss = streams + (size_t)s * l;
-        if (!t5_site_stream(c, data, s, ss) || !t5_family_ok(c, ss)) {
-            ok = 0;
-            break;
-        }
-        st->site_ones[s] = (unsigned)count_ones(ss, l);
-        st->site_period[s] = (unsigned)fundamental_period(ss, l);
-        st->ones += (u64)st->site_ones[s] * (c->blocks / l);
-        st->short_period += st->site_period[s] < l;
-        st->distinct += !t5_seen_before(streams, s, l);
-    }
+    if (!t5_shape_ok(c)) return 0;
+    u8 *streams = xcalloc((size_t)c->n * c->l, 1);
+    while (st->checked < c->n && t5_check_site(c, data, streams, st)) { }
     free(streams);
-    return ok;
+    return st->checked == c->n;
 }

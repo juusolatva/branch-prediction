@@ -254,6 +254,52 @@ static void perf_start(void)
                          PERF_IOC_FLAG_GROUP) == 0;
 }
 
+/* This trial's scheduling deltas from a group read (nr, time_enabled,
+ * time_running, then one value per member).  PERF_OK, or the PERF_* reason
+ * why they make its counts unusable. */
+static int perf_trial_times(const u64 *buf, u64 *enabled, u64 *running)
+{
+    if (buf[1] < perf_enabled_start || buf[2] < perf_running_start) return PERF_TIMES_INVALID;
+    *enabled = buf[1] - perf_enabled_start;
+    *running = buf[2] - perf_running_start;
+    if (*running > *enabled) return PERF_TIMES_INVALID;
+    return *running ? PERF_OK : PERF_NOT_SCHEDULED;
+}
+
+/* The factor from raw to estimated counts: above 1 when the counters were
+ * time-shared during the trial, which is noted once per run. */
+static double perf_scale(u64 enabled, u64 running)
+{
+    static int warned = 0;
+    if (running >= enabled) return 1.0;
+    if (!warned)
+        fprintf(stderr, "Note: perf counters were shared with other users; "
+                        "counts are scaled estimates.\n");
+    warned = 1;
+    return (double)enabled / (double)running;
+}
+
+/* Reads the stopped group and stores the trial's counts and scheduling
+ * times in r; returns the trial's PERF_* status. */
+static int perf_read_trial(Result *r)
+{
+    u64 buf[3 + CTR_COUNT];
+    u64 enabled = 0;
+    u64 running = 0;
+    if (!perf_read_group(buf)) return PERF_READ_FAILED;
+    const int status = perf_trial_times(buf, &enabled, &running);
+    if (status != PERF_OK) return status;
+    const double scale = perf_scale(enabled, running);
+    for (int c = 0; c < CTR_COUNT; c++) {
+        if (!perf_has(c)) continue;
+        r->raw_counts[c] = buf[3 + perf_slot[c]];
+        r->counts[c] = (u64)((double)r->raw_counts[c] * scale);
+    }
+    r->enabled_ns = enabled;
+    r->running_ns = running;
+    return PERF_OK;
+}
+
 /* Stores the trial's counts and sets r->perf_status to exactly one PERF_*
  * reason on every path. */
 static void perf_stop(Result *r)
@@ -262,45 +308,13 @@ static void perf_stop(Result *r)
     r->open_mask   = perf_open_mask;
     r->raw_mask    = perf_raw_mask;
     if (perf_leader < 0) return;
-    int stopped = ioctl(perf_leader, PERF_EVENT_IOC_DISABLE,
-                        PERF_IOC_FLAG_GROUP) == 0;
-    int started = perf_started;
+    const int stopped = ioctl(perf_leader, PERF_EVENT_IOC_DISABLE,
+                              PERF_IOC_FLAG_GROUP) == 0;
+    const int started = perf_started;
     perf_started = 0;
-    r->perf_status = PERF_START_FAILED;
-    if (!started) return;
-    r->perf_status = PERF_STOP_FAILED;
-    if (!stopped) return;
-
-    /* nr, time_enabled, time_running, then one value per member */
-    u64 buf[3 + CTR_COUNT];
-    r->perf_status = PERF_READ_FAILED;
-    if (!perf_read_group(buf)) return;
-    r->perf_status = PERF_TIMES_INVALID;
-    if (buf[1] < perf_enabled_start || buf[2] < perf_running_start) return;
-    u64 enabled = buf[1] - perf_enabled_start;
-    u64 running = buf[2] - perf_running_start;
-    if (running > enabled) return;
-    r->perf_status = PERF_NOT_SCHEDULED;
-    if (!running) return;
-
-    double scale = 1.0;
-    if (running < enabled) {       /* counters were time-shared this trial */
-        static int warned = 0;
-        scale = (double)enabled / (double)running;
-        if (!warned) {
-            fprintf(stderr, "Note: perf counters were shared with other users; "
-                            "counts are scaled estimates.\n");
-            warned = 1;
-        }
-    }
-    for (int c = 0; c < CTR_COUNT; c++) {
-        if (!perf_has(c)) continue;
-        r->raw_counts[c] = buf[3 + perf_slot[c]];
-        r->counts[c] = (u64)((double)r->raw_counts[c] * scale);
-    }
-    r->enabled_ns  = enabled;
-    r->running_ns  = running;
-    r->perf_status = PERF_OK;
+    if (!started)      r->perf_status = PERF_START_FAILED;
+    else if (!stopped) r->perf_status = PERF_STOP_FAILED;
+    else               r->perf_status = perf_read_trial(r);
 }
 
 static int perf_available(void)  { return perf_leader >= 0; }
@@ -325,9 +339,8 @@ static int result_has(const Result *r, int ctr)
  * known population (e.g. not retired branches vs speculative misses). */
 static int miss_rate_valid(const Result *r)
 {
-    if (!result_has(r, CTR_BRANCHES) || !result_has(r, CTR_MISSES) ||
-        !r->counts[CTR_BRANCHES])
-        return 0;
+    if (!result_has(r, CTR_BRANCHES) || !result_has(r, CTR_MISSES)) return 0;
+    if (!r->counts[CTR_BRANCHES]) return 0;
     const int sem = result_sem(r, CTR_BRANCHES);
     return sem != SEM_UNKNOWN && sem == result_sem(r, CTR_MISSES);
 }
