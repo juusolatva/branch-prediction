@@ -1,6 +1,9 @@
 # branch-prediction
 
 [![CI](https://github.com/juusolatva/branch-prediction/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/juusolatva/branch-prediction/actions/workflows/ci.yml)
+[![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=juusolatva_branch-bench-private&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=juusolatva_branch-bench-private)
+<!-- TODO: uncomment once the badge is enabled in CodeScene: [![CodeScene Average Code Health](https://codescene.io/projects/88702/status-badges/average-code-health)](https://codescene.io/projects/88702) -->
+[![Coverage](https://sonarcloud.io/api/project_badges/measure?project=juusolatva_branch-bench-private&metric=coverage)](https://sonarcloud.io/summary/new_code?id=juusolatva_branch-bench-private)
 
 A more advanced benchmark for testing out gains from branch prediction or conversely losses from mispredictions.
 
