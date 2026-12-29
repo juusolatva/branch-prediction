@@ -44,6 +44,40 @@ class IntegrityTests(unittest.TestCase):
                     with self.assertRaisesRegex(checker.Failure, f'{field} has counters'):
                         check(records)
 
+    def test_hidden_summary_lines(self):
+        """A pair cannot say that its ratio or cost line was not printed."""
+        examples = [self.records, *(checker.load(ROOT / f'examples/{name}.jsonl') for name in
+                                    ('i5-8350U-test7-standard', 'i5-8350U-test8-standard',
+                                     'ryzen-9600x-layouts-quick'))]
+        for original in examples:
+            checker.check_pairs(original)
+            first = {p['test']: p['pair'] for p in reversed(original) if p['type'] == 'pair'}
+            for test, pair in first.items():
+                for field, value in (('ratio_label', None), ('ratio_label', 'Speedup'), ('cost_shown', None)):
+                    with self.subTest(test=test, field=field, value=value):
+                        records = copy.deepcopy(original)
+                        p = next(p for p in records if p['type'] == 'pair' and p['pair'] == pair)
+                        p[field] = not p[field] if field == 'cost_shown' else value
+                        with self.assertRaisesRegex(checker.Failure, field.replace('_', '.')):
+                            checker.check_pairs(records)
+
+    def test_cost_shown_is_a_boolean(self):
+        next(p for p in self.records if p['type'] == 'pair' and p['cost_shown'])['cost_shown'] = 1
+        with self.assertRaisesRegex(checker.Failure, 'cost_shown 1, want True'):
+            checker.check_pairs(self.records)
+
+    def test_cost_line_follows_the_counters(self):
+        """Without counts there is no cost line, and none may be claimed."""
+        for t in (t for t in self.records if t['type'] == 'trial'):
+            t['perf_status'] = 'unavailable'
+        for p in (p for p in self.records if p['type'] == 'pair'):
+            p.update(valid=0, cost_status='unavailable', effective_cost=None, cost_shown=False,
+                     delta=dict.fromkeys(p['delta']))
+        checker.check_pairs(self.records)
+        next(p for p in self.records if p['type'] == 'pair')['cost_shown'] = True
+        with self.assertRaisesRegex(checker.Failure, 'cost_shown'):
+            checker.check_pairs(self.records)
+
     def bias_rows(self):
         return {(v['test'], v['variant']): v for v in self.records
                 if v['type'] == 'variant' and v['test'] == 2}

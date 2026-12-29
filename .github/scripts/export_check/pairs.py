@@ -1,6 +1,8 @@
 """Trials, pair summaries rebuilt from them, pair inputs and Test 2's bias."""
+import re
+
 from .common import (COST_MIN_MISSES_PER_PAIR, COUNTERS, INPUT_TESTS, ORDER_MIN_ITEMS, T2_LABELS,
-                     T2_ROWS, by_type, check, close, ok, test_variants, valid_counts)
+                     T2_ROWS, T2_WORDS, by_type, check, close, ok, test_variants, valid_counts)
 
 
 def check_counter_keys(record, field, where):
@@ -99,8 +101,50 @@ def rebuild_pair(pair, trials):
             "cost_status": status}
 
 
+# Ratio labels by (test, a, b), as Tests 1 to 4 pass them to emit_pair_ratio(), and the pairs
+# whose cost those tests print.
+RATIO_LABELS = {(1, 0, 1): "Slowdown",
+                (4, 0, 2): "Branch, shuffled vs sorted",
+                (4, 0, 1): "Sorted, branchless vs branch",
+                (4, 2, 3): "Shuffled, branchless vs branch"}
+RATIO_LABELS.update({(2, 3 * k + order, 3 * k + 2): f"{bias} shuffled vs {name}"
+                     for k, (bias, _) in enumerate(T2_WORDS)
+                     for order, name in enumerate(("periodic", "clustered"))})
+RATIO_LABELS.update({(3, 2 * k, 2 * k + 1): f"T={1 << k} shuffled vs cyclic" for k in range(7)})
+COST_PAIRS = ((1, 0, 1), (2, 6, 8), (3, 12, 13), (4, 0, 2))
+
+
+def layout_label(a, b):
+    """Tests 7 and 8 name the geometry and both kinds, from row labels such
+    as "N=  64 S= 8 P= 0 taken r1"."""
+    words_a = re.sub("= +", "=", a["label"]).split()
+    words_b = re.sub("= +", "=", b["label"]).split()
+    return f"{' '.join(words_a[:3])}: {words_b[3]} vs {words_a[3]}"
+
+
+def expected_lines(p, variants):
+    """The ratio label a pair must have, and whether its test prints its
+    effective cost when there is one.  The report check trusts both fields."""
+    test, a, b = key = p["test"], p["a"], p["b"]
+    if test == 5:
+        return "Reference vs de Bruijn 32", True
+    if test in (7, 8):
+        return layout_label(variants[(test, a)], variants[(test, b)]), False
+    return RATIO_LABELS.get(key), key in COST_PAIRS
+
+
+def check_recorded_lines(p, status, variants, where):
+    """An export must not hide a line that its report then lacks."""
+    label, has_cost = expected_lines(p, variants)
+    check(p["ratio_label"] == label, f"{where}: ratio label {p['ratio_label']!r}, want {label!r}")
+    shown = has_cost and status != "unavailable"
+    # "is", because 1 == True: the C code only writes true or false.
+    check(p["cost_shown"] is shown, f"{where}: cost_shown {p['cost_shown']}, want {shown}")
+
+
 def check_pairs(records):
     trials = by_type(records, "trial")
+    variants = {(v["test"], v["variant"]): v for v in by_type(records, "variant")}
     pairs = by_type(records, "pair")
     for p in pairs:
         want = rebuild_pair(p, trials)
@@ -113,6 +157,7 @@ def check_pairs(records):
         for name, value in want["delta"].items():
             check(close(p["delta"][name], value),
                   f"{where}: delta {name} {p['delta'][name]}, rebuilt {value}")
+        check_recorded_lines(p, want["cost_status"], variants, where)
     ok(f"{len(pairs)} pair records rebuilt from {len(trials)} trials")
 
 
