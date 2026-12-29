@@ -468,8 +468,8 @@ jobs:
       # Pull requests from forks get no secrets, and Dependabot's get only
       # Dependabot secrets. SONAR_TOKEN is an Actions secret only, on purpose:
       # this job runs the packages a Dependabot pull request updates, which
-      # must not reach the token before review. Both skip the scan. It waits
-      # for the quality gate and fails the job if it fails
+      # must not reach the token before review. Both skip the scan. The scan
+      # waits for the quality gate and fails the job if it fails
       # (sonar-project.properties).
       - name: SonarQube Cloud scan
         if: env.HAS_SONAR_TOKEN == 'true'
