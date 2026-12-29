@@ -117,8 +117,9 @@ COST_PAIRS = ((1, 0, 1), (2, 6, 8), (3, 12, 13), (4, 0, 2))
 def layout_label(a, b):
     """Tests 7 and 8 name the geometry and both kinds, from row labels such
     as "N=  64 S= 8 P= 0 taken r1"."""
-    (*cell, kind_a), (*_, kind_b) = (re.sub("= +", "=", v["label"]).split()[:4] for v in (a, b))
-    return f"{' '.join(cell)}: {kind_b} vs {kind_a}"
+    words_a = re.sub("= +", "=", a["label"]).split()
+    words_b = re.sub("= +", "=", b["label"]).split()
+    return f"{' '.join(words_a[:3])}: {words_b[3]} vs {words_a[3]}"
 
 
 def expected_lines(p, variants):
@@ -137,6 +138,7 @@ def check_recorded_lines(p, status, variants, where):
     label, has_cost = expected_lines(p, variants)
     check(p["ratio_label"] == label, f"{where}: ratio label {p['ratio_label']!r}, want {label!r}")
     shown = has_cost and status != "unavailable"
+    # "is", because 1 == True: the C code only writes true or false.
     check(p["cost_shown"] is shown, f"{where}: cost_shown {p['cost_shown']}, want {shown}")
 
 

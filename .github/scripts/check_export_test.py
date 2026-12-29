@@ -61,6 +61,11 @@ class IntegrityTests(unittest.TestCase):
                         with self.assertRaisesRegex(checker.Failure, field.replace('_', '.')):
                             checker.check_pairs(records)
 
+    def test_cost_shown_is_a_boolean(self):
+        next(p for p in self.records if p['type'] == 'pair' and p['cost_shown'])['cost_shown'] = 1
+        with self.assertRaisesRegex(checker.Failure, 'cost_shown 1, want True'):
+            checker.check_pairs(self.records)
+
     def test_cost_line_follows_the_counters(self):
         """Without counts there is no cost line, and none may be claimed."""
         for t in (t for t in self.records if t['type'] == 'trial'):
