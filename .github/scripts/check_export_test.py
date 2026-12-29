@@ -25,6 +25,56 @@ class IntegrityTests(unittest.TestCase):
         with self.assertRaisesRegex(checker.Failure, 'inconsistent result'):
             checker.check_trials(self.records)
 
+    def test_missing_or_extra_counter_keys(self):
+        """Omitted raw counts must not hide forged scaled counts."""
+        cases = (('trial', 'raw_counts', checker.check_trials),
+                 ('trial', 'counts', checker.check_trials),
+                 ('pair', 'delta', checker.check_pairs))
+        for kind, field, check in cases:
+            for change in ('empty', 'missing', 'extra'):
+                with self.subTest(field=field, change=change):
+                    records = copy.deepcopy(self.records)
+                    record = next(r for r in records if r['type'] == kind)
+                    if change == 'empty':
+                        record[field] = {}
+                    elif change == 'missing':
+                        del record[field]['misses']
+                    else:
+                        record[field]['invented'] = None
+                    with self.assertRaisesRegex(checker.Failure, f'{field} has counters'):
+                        check(records)
+
+    def bias_rows(self):
+        return {(v['test'], v['variant']): v for v in self.records
+                if v['type'] == 'variant' and v['test'] == 2}
+
+    def test_forged_bias_labels(self):
+        """0/0 satisfies any ratio, so labels must be the fixed ones."""
+        variants = self.bias_rows()
+        checker.check_bias(variants)
+        for bias in ('0/0', '2/32', '-1/-16'):
+            with self.subTest(bias=bias):
+                forged = copy.deepcopy(variants)
+                for k in range(3):
+                    row = forged[(2, k)]
+                    row['label'] = ' '.join([bias] + row['label'].split()[1:])
+                with self.assertRaisesRegex(checker.Failure, 'unexpected label'):
+                    checker.check_bias(forged)
+
+    def test_swapped_bias_labels(self):
+        variants = self.bias_rows()
+        a, b = variants[(2, 1)], variants[(2, 2)]
+        a['label'], b['label'] = b['label'], a['label']
+        with self.assertRaisesRegex(checker.Failure, 'unexpected label'):
+            checker.check_bias(variants)
+
+    def test_false_bias_count(self):
+        variants = self.bias_rows()
+        for k in range(3):
+            variants[(2, k)]['cond_true'] += 1
+        with self.assertRaisesRegex(checker.Failure, 'is not 1/16'):
+            checker.check_bias(variants)
+
     def reject_structure(self, records, message):
         with self.assertRaisesRegex(checker.Failure, message):
             checker.check_structure(records)

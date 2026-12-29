@@ -1,6 +1,13 @@
 """Trials, pair summaries rebuilt from them, pair inputs and Test 2's bias."""
-from .common import (COST_MIN_MISSES_PER_PAIR, INPUT_TESTS, ORDER_MIN_ITEMS, T2_ROWS, Failure,
-                     by_type, check, close, ok, test_variants, valid_counts)
+from .common import (COST_MIN_MISSES_PER_PAIR, COUNTERS, INPUT_TESTS, ORDER_MIN_ITEMS, T2_LABELS,
+                     T2_ROWS, by_type, check, close, ok, test_variants, valid_counts)
+
+
+def check_counter_keys(record, field, where):
+    """The C code always writes every counter, null when it has no value, so
+    a missing key would hide a value from the checks."""
+    names = sorted(record[field])
+    check(names == sorted(COUNTERS), f"{where}: {field} has counters {names}, want {sorted(COUNTERS)}")
 
 
 def check_trial_counts(t, where):
@@ -8,8 +15,8 @@ def check_trial_counts(t, where):
     and scheduling times."""
     enabled, running = t["enabled_ns"], t["running_ns"]
     check(0 < running <= enabled, f"{where}: running {running} ns, enabled {enabled} ns")
-    for name, raw in t["raw_counts"].items():
-        scaled = t["counts"][name]
+    for name in COUNTERS:
+        raw, scaled = t["raw_counts"][name], t["counts"][name]
         check((raw is None) == (scaled is None), f"{where}: {name} raw/scaled mismatch")
         if raw is None:
             continue
@@ -29,6 +36,8 @@ def check_trials(records):
     results = {}
     for t in by_type(records, "trial"):
         where = f"trial seq {t['seq']}"
+        for field in ("counts", "raw_counts"):
+            check_counter_keys(t, field, where)
         key = (t["test"], t["variant"])
         result = int(t["result"])
         check(key not in results or results[key] == result,
@@ -82,7 +91,7 @@ def rebuild_pair(pair, trials):
             delta[name] = delta.get(name, 0.0) + (float(cb[name]) - float(ca[name]))
     open_names = open_names or set()
     delta = {name: (delta[name] if name in open_names else None)
-             for name in pair["delta"]}
+             for name in COUNTERS}
     status, cost = cost_status(delta, open_names, valid)
     slowdown = ms_b / ms_a if ms_a else None
     return {"pairs": pairs, "valid": valid, "time_ms_a": ms_a, "time_ms_b": ms_b,
@@ -96,6 +105,7 @@ def check_pairs(records):
     for p in pairs:
         want = rebuild_pair(p, trials)
         where = f"pair {p['pair']} (test {p['test']})"
+        check_counter_keys(p, "delta", where)
         for field in ("pairs", "valid", "cost_status"):
             check(p[field] == want[field], f"{where}: {field} {p[field]}, rebuilt {want[field]}")
         for field in ("time_ms_a", "time_ms_b", "slowdown", "effective_cost"):
@@ -159,49 +169,39 @@ def check_pair_inputs(records, variants):
     ok(f"{len(pairs)} pairs compare equal work and matching inputs")
 
 
-def bias_of(words, where):
-    try:
-        num, den = (int(x) for x in words[0].split("/"))
-    except ValueError:
-        raise Failure(f"{where}: label does not start with a bias")
-    return num, den
-
-
 def check_constant_row(v, value, where):
     """A constant control: no ones, or every item one."""
     want = 0 if value == "0" else v["pass_items"]
     check(v["cond_true"] == want, f"{where}: cond_true {v['cond_true']}, want {want}")
 
 
-def check_bias_row(v, per_bias):
-    """One Test 2 row has exactly its bias's ones per pass, and a periodic
-    row's word has that bias; records its count in per_bias."""
+def check_bias_row(v, expected, per_bias):
+    """One Test 2 row has its variant's fixed label and exactly that bias's
+    ones per pass; records its count in per_bias."""
     where = f"Test 2 {v['label']!r}"
     check(v["cond_true"] is not None and v["pass_items"] is not None, f"{where}: no input record")
     words = v["label"].split()
-    check(len(words) >= 2, f"{where}: unexpected label")
+    check(words == expected.split(), f"{where}: unexpected label, want {expected!r}")
     if words[0] == "Constant":
         check_constant_row(v, words[1], where)
         return
-    num, den = bias_of(words, where)
+    num, den = (int(x) for x in words[0].split("/"))
     check(v["cond_true"] * den == v["pass_items"] * num,
           f"{where}: {v['cond_true']} of {v['pass_items']} is not {num}/{den}")
-    if words[1] == "periodic":
-        word = words[2]
-        check(word.count("1") * den == len(word) * num, f"{where}: word {word} is not {num}/{den}")
     per_bias.setdefault(words[0], set()).add(v["cond_true"])
 
 
 def check_bias(variants):
-    """Test 2: each row has exactly its bias's ones per pass, a periodic
-    row's word has that bias, and one bias's three orders share one count."""
+    """Test 2: each row has its fixed label and exactly its bias's ones per
+    pass, and one bias's three orders share one count."""
     rows = test_variants(variants, 2)
     if not rows:
         return
     check(len(rows) == T2_ROWS, f"Test 2: {len(rows)} rows, want {T2_ROWS}")
+    check(set(rows) == set(range(T2_ROWS)), f"Test 2: variants {sorted(rows)}, want 0-{T2_ROWS - 1}")
     per_bias = {}
-    for v in rows.values():
-        check_bias_row(v, per_bias)
+    for k, v in rows.items():
+        check_bias_row(v, T2_LABELS[k], per_bias)
     for bias, counts in per_bias.items():
         check(len(counts) == 1, f"Test 2 bias {bias}: orders differ in ones per pass {sorted(counts)}")
     ok(f"Test 2: {len(rows)} rows have their exact bias")
