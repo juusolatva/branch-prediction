@@ -31,7 +31,7 @@ a pair must have equal work and, where recorded, equal item and
 condition-true counts; a pair that compares two kernels must see the same
 input hash, and a pair that compares two orders of one kernel different
 ones (except Test 3's single-target pair and inputs below 1024 items).  Test 2 must have all 17 rows
-with their exact bias.  These counts are what the C code recorded, so they
+with their fixed labels and exact bias.  These counts are what the C code recorded, so they
 catch a broken export or wiring, not a wrong buffer; the C code checks the
 buffers themselves.  The run must not have flagged a result mismatch
 (meta results_ok).
@@ -39,7 +39,7 @@ buffers themselves.  The run must not have flagged a result mismatch
 Every check must have something to compare: an empty export or report
 fails.  Standard library only.  The schema, revision and the constants
 in export_check/common.py must change together with branch_bench.c
-(JSON_SCHEMA, BENCH_REVISION, COST_MIN_MISSES_PER_PAIR, T2_ROWS), and the
+(JSON_SCHEMA, BENCH_REVISION, COST_MIN_MISSES_PER_PAIR, T2_LABELS), and the
 profile grids in export_check/grids.py with its profiles.
 
 Usage: check_export.py EXPORT [--report REPORT.md] [--kernel-counts FILE]

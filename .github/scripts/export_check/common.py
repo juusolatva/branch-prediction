@@ -3,7 +3,15 @@ import json
 import math
 
 COST_MIN_MISSES_PER_PAIR = 1000.0
-T2_ROWS = 17
+COUNTERS = ("branches", "misses", "cycles")    # counter_descs[] in C
+# Test 2's rows by variant number, as t2_labels[] in C (spacing collapsed):
+# three orders of each bias, then the constant controls.
+T2_WORDS = (("1/16", "1000000000000000"), ("1/4", "1000"), ("1/2", "10"),
+            ("3/4", "1110"), ("15/16", "1111111111111110"))
+T2_LABELS = tuple(f"{bias} {order}" for bias, word in T2_WORDS
+                  for order in (f"periodic {word}", "clustered", "shuffled")
+                  ) + ("Constant 0", "Constant 1")
+T2_ROWS = len(T2_LABELS)
 INPUT_TESTS = (1, 2, 3, 4, 5, 8)   # tests whose measured rows record their input
 T5_MIN_MEASURE_PERIODS = 64
 T5_FAMILIES = ("random-words", "constant-0", "alternating", "de-bruijn", "balanced-ref")
