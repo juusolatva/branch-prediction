@@ -112,7 +112,8 @@ that is not open, a trial whose read failed, a ratio without data) is
 report.md` rebuilds every pair summary from the trials and checks the
 report's medians, ranges, counter columns, ratios, cost lines, Test 5's
 matrices and exposure records, Test 6's loop-exit curve and the curve
-tables of Tests 7 and 8 against them, and re-emits every Test 7 and 8
+tables of Tests 7 and 8 against them, checks that no pair hides a ratio or
+cost line its test prints, and re-emits every Test 7 and 8
 layout (Test 8's routes rebuilt from the seed). For revision 8 it also
 checks the replicas: one geometry's replicas share their bytes, route and
 page offset at distinct entries, mappings are replica-major, pairs are
