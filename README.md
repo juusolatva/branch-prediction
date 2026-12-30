@@ -44,16 +44,16 @@ in the report and are excluded from the effective cost per miss and the cycle ra
 
 The release workflow builds static Linux binaries for x86-64 and arm64 (aarch64), using the newest GCC release and the flags above. When published, they are available from this repository's [releases](https://github.com/juusolatva/branch-prediction/releases). `branch-bench`'s 1.0.0 release is the older, simpler benchmark. Build from this checkout with `./run.sh` to run the current development code.
 
-Being static, the binaries run on any Linux of that architecture, including musl systems such as OpenWrt. The banner shows the compiler, flags and release tag. Download the one for your machine (`uname -m`) and its `.sha256` file, then:
+Being static, the binaries run on any Linux of that architecture, including musl systems such as OpenWrt. The banner shows the compiler, flags and release tag. Each comes in a `.tar.gz` archive with this README, the license and the notices for the libraries linked into it. Download the archive for your machine (`uname -m`) and its `.sha256` file, set `tag` to that release, then:
 
 ```sh
-bin=$(ls branch_bench-*-linux-"$(uname -m)")
-sha256sum -c "$bin.sha256"
-chmod +x "$bin"
-./"$bin" -n 5 -o report.md
+tag=vX.Y.Z
+name=branch_bench-$tag-linux-$(uname -m)
+sha256sum -c "$name.tar.gz.sha256" && tar -xzf "$name.tar.gz" &&
+  "./$name/branch_bench" -n 5 -o report.md
 ```
 
-`gh attestation verify <file> --repo juusolatva/branch-prediction` checks that a binary was built by this repository's release workflow.
+`gh attestation verify <file> --repo juusolatva/branch-prediction` checks that an archive, or the binary in it, was built by this repository's release workflow.
 
 ## Saving results
 

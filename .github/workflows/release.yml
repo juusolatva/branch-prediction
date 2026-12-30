@@ -1,9 +1,11 @@
 name: Release
 
 # A version tag (v*) builds static binaries for x86-64 and arm64 with the
-# gcc-latest image, checks them as CI checks its builds and publishes them,
-# with a .sha256 file each and build provenance attestations, as a GitHub
-# release. Only signed tags that GitHub verifies are published.
+# gcc-latest image, checks them as CI checks its builds and packages each with
+# README.md, LICENSE and the notices for the libraries linked into it. The
+# archives are published, with a .sha256 file each and build provenance
+# attestations, as a GitHub release. Only signed tags that GitHub verifies are
+# published.
 # Pull requests that change this workflow or the image run the builds and
 # checks only, so a broken release build shows up before the next tag.
 on:
@@ -13,6 +15,7 @@ on:
     paths:
       - .github/workflows/release.yml
       - .github/gcc-latest/**
+      - .github/release/**
       - .github/scripts/layout_*
       - .github/scripts/check_layout.py
       - branch_bench.c
@@ -52,20 +55,35 @@ jobs:
           flags="$BENCH_FLAGS -static"
           if [ "$ARCH" = x86_64 ]; then flags="$flags $JCC_FLAGS"; fi
           commit=$(git describe --tags --always --dirty)
+          # The label becomes a C string literal and part of file names, and
+          # a tag name may contain '"' or '/'. Checked before any use.
+          case $commit in
+            '' | *[!A-Za-z0-9._+-]*)
+              echo "git describe gives '$commit', which has characters outside [A-Za-z0-9._+-]"
+              exit 1 ;;
+          esac
           if [ "$GITHUB_REF_TYPE" = tag ] && [ "$commit" != "$GITHUB_REF_NAME" ]; then
             echo "git describe gives $commit, not the tag $GITHUB_REF_NAME"
             exit 1
           fi
           echo "BUILD_COMMIT=$commit" >> "$GITHUB_ENV"
-          echo "BIN=branch_bench-$commit-linux-$ARCH" >> "$GITHUB_ENV"
-          export flags commit
-          mkdir dist
+          # The archive's name (without .tar.gz) and its top-level directory.
+          BIN=branch_bench-$commit-linux-$ARCH
+          echo "BIN=$BIN" >> "$GITHUB_ENV"
+          export flags commit BIN
+          mkdir -p "dist/$BIN/licenses"
           image=$(sed -n 's/^FROM //p' .github/gcc-latest/Dockerfile)
           docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" -w /src \
-            -e flags -e commit -e ARCH "$image" sh -ec '
+            -e flags -e commit -e BIN "$image" sh -ec '
               gcc --version
               gcc $flags -DBUILD_FLAGS="\"$flags\"" -DBUILD_COMMIT="\"$commit\"" \
-                -o "dist/branch_bench-$commit-linux-$ARCH" branch_bench.c
+                -o "dist/$BIN/branch_bench" branch_bench.c
+              # The licence texts and version of the glibc linked in above.
+              cp /usr/share/doc/libc6-dev/copyright "dist/$BIN/licenses/glibc-copyright.txt"
+              cp /usr/share/common-licenses/LGPL-2.1 "dist/$BIN/licenses/LGPL-2.1.txt"
+              { cat .github/release/THIRD_PARTY_NOTICES
+                dpkg-query -W -f "Linked glibc: Debian source package \${source:Package} \${source:Version}\nSource: https://snapshot.debian.org/package/\${source:Package}/\${source:Version}/\n" libc6-dev
+              } > "dist/$BIN/THIRD_PARTY_NOTICES"
               gcc $flags -Wall -Wextra -pedantic -Werror -o dist/layout_test \
                 .github/scripts/layout_test.c .github/scripts/layout_abi.S'
 
@@ -73,7 +91,7 @@ jobs:
       # binary needs nothing from it.
       - name: Check binary
         run: |
-          bin="dist/$BIN"
+          bin="dist/$BIN/branch_bench"
           if readelf -l "$bin" | grep -q INTERP; then
             echo "$bin is dynamically linked"
             exit 1
@@ -99,10 +117,31 @@ jobs:
           python3 .github/scripts/check_layout.py ./dist/layout_test \
             --require-execution --output "$RUNNER_TEMP/layout-static"
 
+      # tar keeps the executable bit. The archive is unpacked and its binary
+      # compared with the one checked above, so what is published is what
+      # was checked.
+      - name: Package
+        run: |
+          cp README.md LICENSE "dist/$BIN/"
+          tar -C dist --sort=name --owner=0 --group=0 --numeric-owner \
+            -czf "dist/$BIN.tar.gz" "$BIN"
+          mkdir unpacked
+          tar -C unpacked -xzf "dist/$BIN.tar.gz"
+          diff -r "dist/$BIN" "unpacked/$BIN"
+          for f in README.md LICENSE THIRD_PARTY_NOTICES \
+            licenses/LGPL-2.1.txt licenses/glibc-copyright.txt; do
+            if [ ! -s "unpacked/$BIN/$f" ]; then
+              echo "$f is missing from the archive or empty"
+              exit 1
+            fi
+          done
+          "unpacked/$BIN/branch_bench" -t 1 --size 64K --reps 1
+          tar -tvzf "dist/$BIN.tar.gz"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.BIN }}
-          path: dist/${{ env.BIN }}
+          path: dist/${{ env.BIN }}.tar.gz
           if-no-files-found: error
 
   release:
@@ -120,17 +159,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # The name goes into API paths unencoded; the build job applies the
+          # same check to git describe, which must equal the tag.
+          case $GITHUB_REF_NAME in
+            v*[!A-Za-z0-9._+-]* | [!v]* | v)
+              echo "tag $GITHUB_REF_NAME has characters outside [A-Za-z0-9._+-]"
+              exit 1 ;;
+          esac
           api="repos/$GITHUB_REPOSITORY/git"
-          read -r type sha <<EOF
-          $(gh api "$api/ref/tags/$GITHUB_REF_NAME" --jq '.object.type + " " + .object.sha')
-          EOF
+          # Plain assignments, so a failed API call stops the step with its
+          # own error (a failure inside a here-document would not).
+          ref=$(gh api "$api/ref/tags/$GITHUB_REF_NAME" --jq '.object.type + " " + .object.sha')
+          read -r type sha <<< "$ref"
           if [ "$type" != tag ]; then
             echo "$GITHUB_REF_NAME is a lightweight tag; push a signed one (git tag -s)"
             exit 1
           fi
-          read -r reason target <<EOF
-          $(gh api "$api/tags/$sha" --jq '.verification.reason + " " + .object.sha')
-          EOF
+          tag=$(gh api "$api/tags/$sha" --jq '.verification.reason + " " + .object.sha')
+          read -r reason target <<< "$tag"
           if [ "$reason" != valid ]; then
             echo "$GITHUB_REF_NAME is not a verified signed tag ($reason); push a signed one (git tag -s)"
             exit 1
@@ -141,6 +187,7 @@ jobs:
             echo "$GITHUB_REF_NAME now points to $target, but this run built $GITHUB_SHA"
             exit 1
           fi
+          echo "TAG_OBJECT=$sha" >> "$GITHUB_ENV"
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -148,16 +195,26 @@ jobs:
           path: dist
           merge-multiple: true
 
-      # Before the checksums, so the glob matches only the binaries.
+      # Only to attest the binaries too; this job never runs them.
+      - name: Unpack
+        run: |
+          mkdir unpacked
+          for f in dist/branch_bench-*.tar.gz; do
+            tar -C unpacked -xzf "$f"
+          done
+
+      # Both the archives and the binaries in them, so either can be verified.
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/branch_bench-*
+          subject-path: |
+            dist/branch_bench-*.tar.gz
+            unpacked/branch_bench-*/branch_bench
 
-      # One <binary>.sha256 per binary, in sha256sum -c format.
+      # One <archive>.sha256 per archive, in sha256sum -c format.
       - name: Checksums
         run: |
           cd dist
-          for f in branch_bench-*; do
+          for f in branch_bench-*.tar.gz; do
             sha256sum "$f" > "$f.sha256"
             cat "$f.sha256"
           done
@@ -166,5 +223,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # Tag objects are immutable, so the same object still means the
+          # signed tag checked above. This narrows, but cannot close, the
+          # window for moving the tag; a ruleset that blocks updating and
+          # deleting v* tags closes it.
+          now=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)
+          if [ "$now" != "$TAG_OBJECT" ]; then
+            echo "$GITHUB_REF_NAME changed after it was verified (was tag object $TAG_OBJECT, now $now)"
+            exit 1
+          fi
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
