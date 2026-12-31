@@ -111,14 +111,14 @@ static void print_usage(const char *prog)
            "                       (default: %u = 4M, max: %lu = 1024M); tests 5–8\n"
            "                       take their sizes from --profile\n"
            "      --reps <N>       passes over the array per trial, tests 1/2/4\n"
-           "                       (default: %u, max: %lu)\n"
+           "                       (default: %d, max: %lu)\n"
            "      --profile <P>    quick, standard or research: the grids of tests 5–8\n"
            "                       (default: standard)\n"
            "      --json <file>    write every trial and summary as JSON Lines (schema 2)\n"
            "      --cpu <N>        pin the benchmark to CPU N (0–1023) before measuring\n"
            "      --seed <N>       base seed for all test inputs (default: 16045690984503054900)\n"
            "  -h, --help           show this help\n",
-           prog, MAX_TRIALS, NUM_TESTS, DEFAULT_SIZE, MAX_SIZE, (unsigned)DEFAULT_REPS, MAX_REPS);
+           prog, MAX_TRIALS, NUM_TESTS, DEFAULT_SIZE, MAX_SIZE, DEFAULT_REPS, MAX_REPS);
 }
 
 /* option_value() followed by parse_count(), for options taking a number. */
