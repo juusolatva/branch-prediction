@@ -111,7 +111,7 @@ static void print_usage(const char *prog)
            "                       (default: %u = 4M, max: %lu = 1024M); tests 5–8\n"
            "                       take their sizes from --profile\n"
            "      --reps <N>       passes over the array per trial, tests 1/2/4\n"
-           "                       (default: %u, max: %lu)\n"
+           "                       (default: %d, max: %lu)\n"
            "      --profile <P>    quick, standard or research: the grids of tests 5–8\n"
            "                       (default: standard)\n"
            "      --json <file>    write every trial and summary as JSON Lines (schema 2)\n"
