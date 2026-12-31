@@ -168,10 +168,10 @@ static void run_test3(FILE *report)
     const size_t len = size;
     if (len % (1u << 20) == 0)
         printf("TEST 3 — Indirect Dispatch  (1–%u targets, cyclic vs shuffled, %zuM calls)\n",
-               NUM_FUNCS, len >> 20);
+               (unsigned)NUM_FUNCS, len >> 20);
     else
         printf("TEST 3 — Indirect Dispatch  (1–%u targets, cyclic vs shuffled, %zu calls)\n",
-               NUM_FUNCS, len);
+               (unsigned)NUM_FUNCS, len);
     printf("  Calls leaf functions via pointer. The indirect predictor must guess the target address.\n\n");
     if (!test3_size_ok(len)) {
         emit_skip(report, T3_TITLE,

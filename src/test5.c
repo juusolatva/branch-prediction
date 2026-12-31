@@ -602,7 +602,8 @@ static void t5_notes(FILE *report, const T5Profile *p)
     snprintf(line[0], sizeof line[0], "Training: %s complete periods per site before every "
              "trial; cumulative exposure per kernel is in the export (exposure_before).", exp);
     snprintf(line[1], sizeof line[1], "Footprint: %s data bytes per cell in each group (%u "
-             "for the controls); cache residency is not measured.", groups, T5_CONTROL_BLOCKS);
+             "for the controls); cache residency is not measured.", groups,
+             (unsigned)T5_CONTROL_BLOCKS);
     snprintf(line[2], sizeof line[2], "Misses include the block and pass loop branches "
              "(1 per N data branches, plus pass exits).");
     snprintf(line[3], sizeof line[3], "These rates describe this kernel's learnability on "

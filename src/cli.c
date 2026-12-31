@@ -118,7 +118,7 @@ static void print_usage(const char *prog)
            "      --cpu <N>        pin the benchmark to CPU N (0–1023) before measuring\n"
            "      --seed <N>       base seed for all test inputs (default: 16045690984503054900)\n"
            "  -h, --help           show this help\n",
-           prog, MAX_TRIALS, NUM_TESTS, DEFAULT_SIZE, MAX_SIZE, DEFAULT_REPS, MAX_REPS);
+           prog, MAX_TRIALS, NUM_TESTS, DEFAULT_SIZE, MAX_SIZE, (unsigned)DEFAULT_REPS, MAX_REPS);
 }
 
 /* option_value() followed by parse_count(), for options taking a number. */
